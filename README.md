@@ -1,31 +1,106 @@
 # ctx
 
 `ctx` is a small CLI for keeping a task context, a quick-capture inbox, and a
-daily end-of-session wrap outside working memory. Everything is stored as an
-append-only event log under `<vault>/.learn/ctx/` (`~/dev/obsidian` by default;
-override with `OBSIDIAN_VAULT` or `CTX_DIR`).
+daily end-of-session wrap outside working memory. Everything is stored as plain
+files under a single data directory.
+
+## Requirements
+
+- Go 1.24.1 or newer to build.
+
+The core CLI has no desktop dependencies. Optional rofi pickers live in
+`contrib/rofi/` as standalone shell scripts on top of the CLI (see
+[Rofi scripts](#rofi-scripts)).
+
+## Install
+
+```bash
+go test ./...
+go install ./cmd/ctx
+```
+
+`go install` puts the `ctx` binary in `$GOBIN` (or `~/go/bin` when `GOBIN` is
+unset); make sure that directory is on your `PATH`. To build into a specific
+location instead:
+
+```bash
+go build -o /usr/local/bin/ctx ./cmd/ctx
+```
+
+## Data directory
+
+All state lives under one directory (`<data-dir>`) as plain files. How you
+manage that source of truth is up to you: a local directory, a synced folder,
+a git repository, an Obsidian vault, or any other tool.
+
+- `CTX_DIR` sets the data directory directly.
+- `OBSIDIAN_VAULT` is an optional convenience: if `CTX_DIR` is unset and it is
+  set, `ctx` uses `$OBSIDIAN_VAULT/.learn/ctx`. This only mirrors one example
+  setup; `ctx` does not require Obsidian or any other tool.
+- Otherwise the data directory defaults to `$XDG_DATA_HOME/ctx` (or
+  `~/.local/share/ctx` when `XDG_DATA_HOME` is unset or not absolute).
+
+For example, to point it at another local directory:
+
+```bash
+export CTX_DIR="$HOME/notes/ctx"
+```
 
 ## Commands
 
 ```text
 ctx note <text...>        append a line to the inbox
-ctx capture               open rofi to capture a line into the inbox
-ctx pick                  open rofi to select/create a thread (Alt+Enter finishes)
-ctx notes                 open rofi to complete a note or add a new one
-ctx finish [title...]     end a thread (rofi picker when no title)
+ctx finish <title...>     end a thread
 ctx start <title...>      select a thread, creating it when missing
 ctx switch <title...>     alias for start
 ctx save <context...>     replace the current thread context
 ctx show                  print the current thread
-ctx list [--all]          list threads newest first (--all includes finished)
+ctx list [--all] [--titles] list threads newest first (--titles one per line)
 ctx inbox [--all]         list inbox items (--all includes done)
 ctx done <n>              mark the n-th open inbox item done
 ctx wrap                  record learned / stuck / next (three lines on stdin)
 ctx review                print open inbox items and recent learned notes
-ctx status [--json]       print the compact bar status (elapsed / spent in JSON)
+ctx status [--json]       print current status (elapsed / spent in JSON)
 ```
 
+## Rofi scripts
+
+Rofi integration is optional and lives outside the core CLI in `contrib/rofi/`.
+The scripts call only `ctx` commands plus `rofi -dmenu`. Install `rofi` with
+your package manager, for example:
+
+```bash
+sudo apt install rofi    # Debian / Ubuntu
+sudo pacman -S rofi      # Arch
+sudo dnf install rofi    # Fedora
+```
+
+From the repository root, install the scripts into a directory on `PATH` (or
+invoke them by path):
+
+```bash
+mkdir -p ~/.local/bin
+install -m 755 contrib/rofi/ctx-* ~/.local/bin/
+```
+
+Make sure `~/.local/bin` is on your `PATH`. Cancelling the picker or submitting
+an empty line is a no-op; input is trimmed and inner whitespace is collapsed to
+single spaces.
+
+- `ctx-capture` prompts with `ctx note >` and appends the entered line to the
+  inbox.
+- `ctx-pick` lists active threads (`ctx list --titles`). Selecting one switches
+  to it; typing a new title selects it, creating the thread when missing.
+  `Alt+Return` (`rofi -kb-custom-1`, exit code 10) finishes the selected thread
+  instead of switching to it.
+- `ctx-notes` lists open inbox items as `YYYY-MM-DD HH:MM text`. Picking a
+  candidate marks that note done; typing any other line adds a new inbox note.
+- `ctx-finish` lists active threads and finishes the chosen one (custom input
+  is disabled; prints `no threads` when there are none).
+
 ## Files
+
+Paths are relative to `<data-dir>`:
 
 - `events.jsonl`: the source of truth. One flat JSON event per line; current
   state is rebuilt by replaying the whole log.
@@ -56,7 +131,7 @@ Projection rules (`internal/state`):
 - `thread_selected` creates the thread when missing, reopens it when finished,
   and selects it; `context_saved` replaces context and bumps `updated`;
   `thread_finished` stamps `finished` and clears the selection when the thread
-  was current. `list` / `pick` show active threads, `list --all` adds finished.
+  was current. `list` shows active threads, `list --all` adds finished.
 - `note_added` appends a note; `note_done` marks it done (idempotent).
   `inbox` shows open notes, `inbox --all` includes done.
 - `wrap_recorded` keeps end-of-session answers for `review` (last 7 days).
@@ -68,12 +143,14 @@ Projection rules (`internal/state`):
   the machine is idle while a thread is current, that time still counts (no
   pause events).
 
-## Build
+## Optional desktop integration
 
-```bash
-go test ./...
-go build -o ~/.local/bin/ctx ./cmd/ctx
+`ctx status --json` emits a compact JSON object for a status bar or panel,
+including `elapsed` and `spent` as `HH:MM` strings when a thread is current. The
+rofi scripts can be bound to hotkeys in any window manager or hotkey daemon;
+for example in sway:
+
+```text
+bindsym $mod+c exec ctx-notes
+bindsym $mod+x exec ctx-pick
 ```
-
-The eww bottom bar polls `ctx status --json`; sway binds note search/add
-(`ctx notes`) and thread picking (`ctx pick`) to rofi.
