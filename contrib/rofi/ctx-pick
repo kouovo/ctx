@@ -1,0 +1,29 @@
+#!/bin/sh
+set -u
+
+titles=$(ctx list --titles)
+status=$?
+if [ "$status" -ne 0 ]; then
+	exit "$status"
+fi
+
+if [ -n "$titles" ]; then
+	choice=$(printf '%s\n' "$titles" | rofi -dmenu -no-fixed-num-lines -p 'ctx thread >' -kb-custom-1 Alt+Return)
+else
+	choice=$(rofi -dmenu -no-fixed-num-lines -p 'ctx thread >' -kb-custom-1 Alt+Return < /dev/null)
+fi
+status=$?
+if [ "$status" -eq 1 ]; then
+	exit 0
+fi
+if [ "$status" -ne 0 ] && [ "$status" -ne 10 ]; then
+	exit "$status"
+fi
+
+title=$(printf '%s' "$choice" | tr -s '[:space:]' ' ' | sed 's/^ *//; s/ *$//')
+[ -n "$title" ] || exit 0
+
+if [ "$status" -eq 10 ]; then
+	exec ctx finish "$title"
+fi
+exec ctx start "$title"

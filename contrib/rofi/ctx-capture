@@ -1,0 +1,15 @@
+#!/bin/sh
+set -u
+
+text=$(rofi -dmenu -no-fixed-num-lines -p 'ctx note >')
+status=$?
+if [ "$status" -eq 1 ]; then
+	exit 0
+fi
+if [ "$status" -ne 0 ]; then
+	exit "$status"
+fi
+
+text=$(printf '%s' "$text" | tr -s '[:space:]' ' ' | sed 's/^ *//; s/ *$//')
+[ -n "$text" ] || exit 0
+exec ctx note "$text"
