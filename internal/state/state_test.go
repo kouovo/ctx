@@ -1,7 +1,7 @@
 package state
 
 import (
-	"errors"
+	"encoding/json"
 	"os"
 	"path/filepath"
 	"strings"
@@ -11,43 +11,174 @@ import (
 
 var testNow = time.Date(2026, 12, 19, 14, 32, 0, 0, time.FixedZone("CST", 8*60*60))
 
-func TestSelectThreadAndSaveContext(t *testing.T) {
-	base := State{Current: "a", Threads: map[string]Thread{
-		"a": {Context: "old", Updated: testNow.Add(-time.Hour)},
-	}}
-	s := SelectThread(base, "b", testNow)
-	if s.Current != "b" {
-		t.Fatalf("current = %q, want b", s.Current)
-	}
-	if _, ok := s.Threads["b"]; !ok {
-		t.Fatal("new thread missing")
-	}
-	if _, ok := base.Threads["b"]; ok {
-		t.Fatal("SelectThread mutated the caller's map")
-	}
-
-	updated, err := SaveContext(s, "stuck on auth", testNow.Add(time.Minute))
+func mustProject(t *testing.T, events []Event) State {
+	t.Helper()
+	s, err := Project(events)
 	if err != nil {
-		t.Fatalf("SaveContext: %v", err)
+		t.Fatalf("Project: %v", err)
 	}
-	got := updated.Threads["b"]
-	if got.Context != "stuck on auth" {
-		t.Fatalf("context = %q", got.Context)
-	}
-	if !got.Updated.Equal(testNow.Add(time.Minute)) {
-		t.Fatalf("updated = %v", got.Updated)
-	}
+	return s
+}
 
-	again := SelectThread(updated, "b", testNow.Add(2*time.Minute))
-	if again.Threads["b"].Context != "stuck on auth" {
-		t.Fatal("reselecting a thread must keep its context")
+func TestProjectReplaysEventLog(t *testing.T) {
+	t1 := testNow
+	t2 := testNow.Add(time.Minute)
+	t3 := testNow.Add(2 * time.Minute)
+	events := []Event{
+		{Time: t1, Type: EventThreadSelected, Title: "write RFC"},
+		{Time: t1, Type: EventContextSaved, Title: "write RFC", Context: "stuck on auth"},
+		{Time: t1, Type: EventNoteAdded, NoteID: "n1", Text: "first"},
+		{Time: t1, Type: EventNoteAdded, NoteID: "n2", Text: "second"},
+		{Time: t2, Type: EventNoteDone, NoteID: "n1"},
+		{Time: t2, Type: EventThreadSelected, Title: "keep"},
+		{Time: t2, Type: EventWrapRecorded, Thread: "keep", Learned: "read returns state"},
+		{Time: t3, Type: EventThreadFinished, Title: "keep"},
+	}
+	s := mustProject(t, events)
+	if s.Current != "" {
+		t.Fatalf("current = %q, want empty after finishing the current thread", s.Current)
+	}
+	thread := s.Threads["write RFC"]
+	if thread.Context != "stuck on auth" || !thread.Updated.Equal(t1) {
+		t.Fatalf("write RFC thread = %+v", thread)
+	}
+	if !s.Threads["keep"].Finished.Equal(t3) {
+		t.Fatalf("keep thread = %+v", s.Threads["keep"])
+	}
+	if len(s.Notes) != 2 || !s.Notes[0].Done || s.Notes[1].Done {
+		t.Fatalf("notes = %+v", s.Notes)
+	}
+	if !s.Notes[0].DoneAt.Equal(t2) || s.Notes[0].Text != "first" {
+		t.Fatalf("first note = %+v", s.Notes[0])
+	}
+	if len(s.Wraps) != 1 || s.Wraps[0].Learned != "read returns state" || s.Wraps[0].Thread != "keep" {
+		t.Fatalf("wraps = %+v", s.Wraps)
+	}
+	open := OpenNotes(s)
+	if len(open) != 1 || open[0].ID != "n2" {
+		t.Fatalf("open notes = %+v", open)
+	}
+	if NextNoteID(s) != "n3" {
+		t.Fatalf("next id = %q", NextNoteID(s))
 	}
 }
 
-func TestSaveContextWithoutCurrent(t *testing.T) {
-	_, err := SaveContext(State{}, "x", testNow)
-	if !errors.Is(err, ErrNoCurrentThread) {
-		t.Fatalf("err = %v, want ErrNoCurrentThread", err)
+func TestSelectReopensFinishedThread(t *testing.T) {
+	finished := mustProject(t, []Event{
+		{Time: testNow, Type: EventThreadSelected, Title: "b"},
+		{Time: testNow.Add(time.Minute), Type: EventThreadFinished, Title: "b"},
+	})
+	if len(Summaries(finished)) != 0 {
+		t.Fatalf("summaries after finish = %+v", Summaries(finished))
+	}
+	reopened := mustProject(t, []Event{
+		{Time: testNow, Type: EventThreadSelected, Title: "b"},
+		{Time: testNow.Add(time.Minute), Type: EventThreadFinished, Title: "b"},
+		{Time: testNow.Add(2 * time.Minute), Type: EventThreadSelected, Title: "b"},
+	})
+	if !reopened.Threads["b"].Finished.IsZero() || reopened.Current != "b" {
+		t.Fatalf("reopened state = %+v", reopened)
+	}
+}
+
+func TestFinishIsIdempotentAndKeepsThread(t *testing.T) {
+	s := mustProject(t, []Event{
+		{Time: testNow, Type: EventThreadSelected, Title: "a"},
+		{Time: testNow, Type: EventThreadSelected, Title: "b"},
+		{Time: testNow.Add(time.Minute), Type: EventThreadFinished, Title: "a"},
+	})
+	if s.Current != "b" {
+		t.Fatalf("current = %q, want b", s.Current)
+	}
+	again, err := Apply(s, Event{Time: testNow.Add(time.Hour), Type: EventThreadFinished, Title: "a"})
+	if err != nil {
+		t.Fatalf("Apply: %v", err)
+	}
+	if !again.Threads["a"].Finished.Equal(testNow.Add(time.Minute)) {
+		t.Fatalf("finished = %v", again.Threads["a"].Finished)
+	}
+	active := Summaries(again)
+	if len(active) != 1 || active[0].Title != "b" {
+		t.Fatalf("active summaries = %+v", active)
+	}
+	if all := AllSummaries(again); len(all) != 2 {
+		t.Fatalf("all summaries = %+v", all)
+	}
+	if _, err := Apply(s, Event{Time: testNow, Type: EventThreadFinished, Title: "missing"}); err == nil || !strings.Contains(err.Error(), "not found") {
+		t.Fatalf("err = %v", err)
+	}
+}
+
+func TestApplyDoesNotMutateAndValidates(t *testing.T) {
+	base := State{
+		Current: "a",
+		Threads: map[string]Thread{"a": {Context: "old", Updated: testNow}},
+		Notes:   []Note{{ID: "n1", Text: "one", Created: testNow}},
+	}
+	next, err := Apply(base, Event{Time: testNow.Add(time.Minute), Type: EventContextSaved, Title: "a", Context: "new"})
+	if err != nil {
+		t.Fatalf("Apply context_saved: %v", err)
+	}
+	if next.Threads["a"].Context != "new" {
+		t.Fatalf("context = %q", next.Threads["a"].Context)
+	}
+	if base.Threads["a"].Context != "old" {
+		t.Fatal("Apply mutated the caller's map")
+	}
+	nextNote, err := Apply(base, Event{Time: testNow.Add(time.Minute), Type: EventNoteDone, NoteID: "n1"})
+	if err != nil {
+		t.Fatalf("Apply note_done: %v", err)
+	}
+	if !nextNote.Notes[0].Done || base.Notes[0].Done {
+		t.Fatal("note_done mutated the caller's slice or missed the note")
+	}
+	bad := []Event{
+		{Time: testNow, Type: EventNoteDone, NoteID: "missing"},
+		{Time: testNow, Type: EventNoteAdded, NoteID: "n1", Text: "dup"},
+		{Time: testNow, Type: "nope"},
+		{Type: EventNoteAdded, NoteID: "n9", Text: "no time"},
+		{Time: testNow, Type: EventContextSaved, Context: "no title"},
+		{Time: testNow, Type: EventWrapRecorded},
+	}
+	for _, ev := range bad {
+		if _, err := Apply(base, ev); err == nil {
+			t.Errorf("Apply(%+v) succeeded, want error", ev)
+		}
+	}
+}
+
+func TestEventLogRoundTripAndErrors(t *testing.T) {
+	dir := t.TempDir()
+	events, err := LoadEvents(dir)
+	if err != nil || len(events) != 0 {
+		t.Fatalf("missing log: events=%v err=%v", events, err)
+	}
+	if err := AppendEvent(dir, Event{Time: testNow, Type: EventNoteAdded, NoteID: "n1", Text: "first"}); err != nil {
+		t.Fatalf("AppendEvent: %v", err)
+	}
+	if err := AppendEvent(dir, Event{Time: testNow, Type: EventNoteDone, NoteID: "n1"}); err != nil {
+		t.Fatalf("AppendEvent: %v", err)
+	}
+	loaded, err := LoadEvents(dir)
+	if err != nil || len(loaded) != 2 || loaded[0].Text != "first" || loaded[1].Type != EventNoteDone {
+		t.Fatalf("loaded = %+v err=%v", loaded, err)
+	}
+	if err := AppendEvent(dir, Event{Time: testNow, Type: EventNoteDone}); err == nil {
+		t.Fatal("invalid event should be rejected on append")
+	}
+
+	badDir := t.TempDir()
+	if err := os.WriteFile(filepath.Join(badDir, "events.jsonl"), []byte("{\"time\":\"2026-12-19T14:32:00+08:00\",\"type\":\"note_done\"}\n"), 0o644); err != nil {
+		t.Fatalf("write bad log: %v", err)
+	}
+	if _, err := LoadEvents(badDir); err == nil || !strings.Contains(err.Error(), "event 1") {
+		t.Fatalf("err = %v", err)
+	}
+	if err := os.WriteFile(filepath.Join(badDir, "events.jsonl"), []byte("{not json}\n"), 0o644); err != nil {
+		t.Fatalf("write bad json: %v", err)
+	}
+	if _, err := LoadEvents(badDir); err == nil {
+		t.Fatal("malformed json should fail")
 	}
 }
 
@@ -72,58 +203,12 @@ func TestSummariesSortsNewestFirst(t *testing.T) {
 	}
 }
 
-func TestInboxLifecycle(t *testing.T) {
-	dir := t.TempDir()
-	items, err := OpenInbox(dir)
-	if err != nil || len(items) != 0 {
-		t.Fatalf("missing inbox: items=%v err=%v", items, err)
-	}
-	if err := AppendInbox(dir, testNow, "remember X"); err != nil {
-		t.Fatalf("AppendInbox: %v", err)
-	}
-	if err := AppendInbox(dir, testNow.Add(time.Minute), "second"); err != nil {
-		t.Fatalf("AppendInbox: %v", err)
-	}
-	items, err = OpenInbox(dir)
-	if err != nil {
-		t.Fatalf("OpenInbox: %v", err)
-	}
-	if len(items) != 2 || !strings.HasSuffix(items[0].Body, "remember X") {
-		t.Fatalf("unexpected items: %+v", items)
-	}
-
-	body, err := CompleteInbox(dir, 1)
-	if err != nil {
-		t.Fatalf("CompleteInbox: %v", err)
-	}
-	if !strings.HasSuffix(body, "remember X") {
-		t.Fatalf("done body = %q", body)
-	}
-	items, err = OpenInbox(dir)
-	if err != nil || len(items) != 1 || !strings.HasSuffix(items[0].Body, "second") {
-		t.Fatalf("after done: items=%+v err=%v", items, err)
-	}
-	data, err := os.ReadFile(inboxPath(dir))
-	if err != nil {
-		t.Fatalf("read inbox: %v", err)
-	}
-	if !strings.Contains(string(data), "- [x] ") {
-		t.Fatalf("inbox missing checked item: %q", string(data))
-	}
-	if _, err := CompleteInbox(dir, 9); err == nil {
-		t.Fatal("out-of-range index should fail")
-	}
-}
-
 func TestWrapAndReview(t *testing.T) {
 	dir := t.TempDir()
-	path, err := AppendWrap(dir, testNow, "write RFC", Wrap{
-		Learned: "read returns updated state",
-		Stuck:   "auth handler location",
-		Next:    "read auth handler",
-	})
+	w := Wrap{Learned: "read returns updated state", Stuck: "auth handler location", Next: "read auth handler"}
+	path, err := WriteDailyWrap(dir, testNow, "write RFC", w)
 	if err != nil {
-		t.Fatalf("AppendWrap: %v", err)
+		t.Fatalf("WriteDailyWrap: %v", err)
 	}
 	wantPath := filepath.Join(dir, "daily", "2026-12-19.md")
 	if path != wantPath {
@@ -139,57 +224,284 @@ func TestWrapAndReview(t *testing.T) {
 		}
 	}
 
-	old := filepath.Join(dir, "daily", "2026-12-01.md")
-	if err := os.WriteFile(old, []byte("- learned: old fact\n"), 0o644); err != nil {
-		t.Fatalf("write old daily note: %v", err)
-	}
-	review, err := CollectReview(dir, testNow, 7)
-	if err != nil {
-		t.Fatalf("CollectReview: %v", err)
-	}
-	if len(review.Learned) != 1 || !strings.Contains(review.Learned[0], "read returns updated state") {
+	s := mustProject(t, []Event{
+		{Time: testNow, Type: EventThreadSelected, Title: "write RFC"},
+		{Time: testNow, Type: EventNoteAdded, NoteID: "n1", Text: "open item"},
+		{Time: testNow, Type: EventWrapRecorded, Thread: "write RFC", Learned: w.Learned, Stuck: w.Stuck, Next: w.Next},
+		{Time: testNow.AddDate(0, 0, -10), Type: EventWrapRecorded, Thread: "old", Learned: "old fact"},
+	})
+	review := CollectReview(s, testNow, 7)
+	if len(review.Learned) != 1 || !strings.HasPrefix(review.Learned[0], "2026-12-19 learned: ") || !strings.Contains(review.Learned[0], "read returns updated state") {
 		t.Fatalf("learned = %v", review.Learned)
 	}
-
-	emptyPath, err := AppendWrap(dir, testNow, "", Wrap{})
+	if len(review.Inbox) != 1 || review.Inbox[0].Text != "open item" {
+		t.Fatalf("inbox = %+v", review.Inbox)
+	}
+	emptyPath, err := WriteDailyWrap(dir, testNow, "", Wrap{})
 	if err != nil || emptyPath != "" {
 		t.Fatalf("empty wrap: path=%q err=%v", emptyPath, err)
 	}
 }
 
 func TestStatus(t *testing.T) {
-	st := BuildStatus(State{}, 0)
+	st := BuildStatus(State{}, testNow)
 	if st.Text != "CTX --" || st.State != "off" {
 		t.Fatalf("empty status = %+v", st)
 	}
-	s := State{Current: "write RFC", Threads: map[string]Thread{
-		"write RFC": {Context: "stuck", Updated: testNow},
-	}}
-	st = BuildStatus(s, 2)
-	if st.Text != "CTX write RFC | stuck | +2" || st.State != "active" || st.Inbox != 2 {
+	s := State{
+		Current:     "write RFC",
+		Threads:     map[string]Thread{"write RFC": {Context: "stuck", Updated: testNow, Spent: time.Hour}},
+		Notes:       []Note{{ID: "n1", Text: "a", Created: testNow}, {ID: "n2", Text: "b", Created: testNow, Done: true}},
+		ActiveSince: testNow.Add(-30 * time.Minute),
+	}
+	st = BuildStatus(s, testNow)
+	if st.Text != "CTX write RFC | stuck | +1" || st.State != "active" || st.Inbox != 1 {
 		t.Fatalf("active status = %+v", st)
+	}
+	if st.Elapsed != "00:30" || st.Spent != "01:30" {
+		t.Fatalf("status time = %+v", st)
 	}
 }
 
-func TestSaveLoadRoundTrip(t *testing.T) {
+func TestMigrateLegacyFiles(t *testing.T) {
 	dir := t.TempDir()
-	s := SelectThread(State{}, "thread", testNow)
-	s, err := SaveContext(s, "ctx", testNow)
+	legacyState := `{
+  "current": "write RFC",
+  "threads": {
+    "write RFC": {"context": "stuck on auth", "updated": "2026-12-19T14:32:00+08:00"},
+    "old task": {"context": "", "updated": "2026-12-18T09:00:00+08:00", "finished": "2026-12-18T10:00:00+08:00"}
+  }
+}`
+	if err := os.WriteFile(filepath.Join(dir, "state.json"), []byte(legacyState), 0o644); err != nil {
+		t.Fatalf("write legacy state: %v", err)
+	}
+	inbox := "- [ ] 2026-12-19 14:32 first\n- [x] 2026-12-19 14:30 done one\nplain text line\n"
+	if err := os.WriteFile(filepath.Join(dir, "inbox.md"), []byte(inbox), 0o644); err != nil {
+		t.Fatalf("write legacy inbox: %v", err)
+	}
+	if err := MigrateLegacy(dir, testNow.Add(time.Hour)); err != nil {
+		t.Fatalf("MigrateLegacy: %v", err)
+	}
+	for _, name := range []string{"state.json.legacy", "inbox.md.legacy"} {
+		if _, err := os.Stat(filepath.Join(dir, name)); err != nil {
+			t.Fatalf("%s missing: %v", name, err)
+		}
+	}
+	for _, name := range []string{"state.json", "inbox.md"} {
+		if _, err := os.Stat(filepath.Join(dir, name)); !os.IsNotExist(err) {
+			t.Fatalf("%s still present", name)
+		}
+	}
+	events, err := LoadEvents(dir)
 	if err != nil {
-		t.Fatalf("SaveContext: %v", err)
+		t.Fatalf("LoadEvents: %v", err)
 	}
-	if err := Save(dir, s); err != nil {
-		t.Fatalf("Save: %v", err)
+	s := mustProject(t, events)
+	if s.Current != "write RFC" {
+		t.Fatalf("current = %q", s.Current)
 	}
-	loaded, err := Load(dir)
+	if s.Threads["write RFC"].Context != "stuck on auth" {
+		t.Fatalf("write RFC = %+v", s.Threads["write RFC"])
+	}
+	if !s.Threads["old task"].Finished.Equal(time.Date(2026, 12, 18, 10, 0, 0, 0, time.FixedZone("CST", 8*60*60))) {
+		t.Fatalf("old task = %+v", s.Threads["old task"])
+	}
+	if len(s.Notes) != 2 {
+		t.Fatalf("notes = %+v", s.Notes)
+	}
+	if s.Notes[0].Text != "first" || s.Notes[0].Done || s.Notes[0].Created.Local().Format("2006-01-02 15:04") != "2026-12-19 14:32" {
+		t.Fatalf("first note = %+v", s.Notes[0])
+	}
+	if s.Notes[1].Text != "done one" || !s.Notes[1].Done {
+		t.Fatalf("second note = %+v", s.Notes[1])
+	}
+	before, err := os.ReadFile(filepath.Join(dir, "events.jsonl"))
 	if err != nil {
-		t.Fatalf("Load: %v", err)
+		t.Fatalf("read events: %v", err)
 	}
-	if loaded.Current != "thread" || loaded.Threads["thread"].Context != "ctx" {
-		t.Fatalf("loaded = %+v", loaded)
+	if err := MigrateLegacy(dir, testNow.Add(2*time.Hour)); err != nil {
+		t.Fatalf("MigrateLegacy again: %v", err)
 	}
-	empty, err := Load(t.TempDir())
-	if err != nil || empty.Current != "" || len(empty.Threads) != 0 {
-		t.Fatalf("empty load: %+v err=%v", empty, err)
+	after, err := os.ReadFile(filepath.Join(dir, "events.jsonl"))
+	if err != nil {
+		t.Fatalf("read events again: %v", err)
+	}
+	if string(before) != string(after) {
+		t.Fatal("second migration changed events")
+	}
+}
+
+func TestSnapshotCacheAndFallbacks(t *testing.T) {
+	dir := t.TempDir()
+	if err := AppendEvent(dir, Event{Time: testNow, Type: EventThreadSelected, Title: "write RFC"}); err != nil {
+		t.Fatalf("AppendEvent: %v", err)
+	}
+	if err := AppendEvent(dir, Event{Time: testNow, Type: EventNoteAdded, NoteID: "n1", Text: "first"}); err != nil {
+		t.Fatalf("AppendEvent: %v", err)
+	}
+
+	// Without a snapshot, LoadState replays the whole log.
+	s, err := LoadState(dir)
+	if err != nil || s.Current != "write RFC" || len(s.Notes) != 1 {
+		t.Fatalf("load without snapshot: %+v err=%v", s, err)
+	}
+	if _, err := RefreshSnapshot(dir); err != nil {
+		t.Fatalf("RefreshSnapshot: %v", err)
+	}
+	logInfo, err := os.Stat(filepath.Join(dir, "events.jsonl"))
+	if err != nil {
+		t.Fatalf("stat events: %v", err)
+	}
+	snap, ok := readSnapshot(dir)
+	if !ok || snap.Offset != logInfo.Size() {
+		t.Fatalf("snapshot offset = %d, log size = %d, ok = %v", snap.Offset, logInfo.Size(), ok)
+	}
+	if len(snap.State.Notes) != 1 || !snap.State.Notes[0].Created.Equal(testNow) {
+		t.Fatalf("snapshot state = %+v", snap.State)
+	}
+
+	// Appending without refreshing: LoadState replays only the tail.
+	if err := AppendEvent(dir, Event{Time: testNow.Add(time.Minute), Type: EventNoteDone, NoteID: "n1"}); err != nil {
+		t.Fatalf("AppendEvent: %v", err)
+	}
+	s, err = LoadState(dir)
+	if err != nil || len(OpenNotes(s)) != 0 || !s.Notes[0].Done {
+		t.Fatalf("tail replay: %+v err=%v", s, err)
+	}
+
+	// A corrupt snapshot falls back to a full replay.
+	if err := os.WriteFile(filepath.Join(dir, "snapshot.json"), []byte("{not json"), 0o644); err != nil {
+		t.Fatalf("write corrupt snapshot: %v", err)
+	}
+	s, err = LoadState(dir)
+	if err != nil || len(s.Notes) != 1 || !s.Notes[0].Done {
+		t.Fatalf("corrupt snapshot fallback: %+v err=%v", s, err)
+	}
+
+	// An outdated projection version is ignored.
+	if _, err := RefreshSnapshot(dir); err != nil {
+		t.Fatalf("RefreshSnapshot: %v", err)
+	}
+	snap, ok = readSnapshot(dir)
+	if !ok {
+		t.Fatal("snapshot missing after refresh")
+	}
+	snap.Version = snapshotVersion + 1
+	data, err := json.Marshal(snap)
+	if err != nil {
+		t.Fatalf("marshal snapshot: %v", err)
+	}
+	if err := os.WriteFile(filepath.Join(dir, "snapshot.json"), data, 0o644); err != nil {
+		t.Fatalf("write outdated snapshot: %v", err)
+	}
+	s, err = LoadState(dir)
+	if err != nil || len(s.Notes) != 1 || !s.Notes[0].Done {
+		t.Fatalf("outdated snapshot fallback: %+v err=%v", s, err)
+	}
+
+	// Deleting the snapshot changes nothing, and a truncated log ignores a
+	// snapshot whose offset is past the log end.
+	if _, err := RefreshSnapshot(dir); err != nil {
+		t.Fatalf("RefreshSnapshot: %v", err)
+	}
+	if err := os.Remove(filepath.Join(dir, "snapshot.json")); err != nil {
+		t.Fatalf("remove snapshot: %v", err)
+	}
+	s, err = LoadState(dir)
+	if err != nil || len(s.Notes) != 1 || !s.Notes[0].Done {
+		t.Fatalf("load without snapshot file: %+v err=%v", s, err)
+	}
+	if _, err := RefreshSnapshot(dir); err != nil {
+		t.Fatalf("RefreshSnapshot: %v", err)
+	}
+	logData, err := os.ReadFile(filepath.Join(dir, "events.jsonl"))
+	if err != nil {
+		t.Fatalf("read events: %v", err)
+	}
+	firstLine := strings.SplitN(string(logData), "\n", 2)[0] + "\n"
+	if err := os.WriteFile(filepath.Join(dir, "events.jsonl"), []byte(firstLine), 0o644); err != nil {
+		t.Fatalf("truncate log: %v", err)
+	}
+	s, err = LoadState(dir)
+	if err != nil || s.Current != "write RFC" || len(s.Notes) != 0 {
+		t.Fatalf("truncated log fallback: %+v err=%v", s, err)
+	}
+}
+
+func TestThreadTimingAccumulatesSegments(t *testing.T) {
+	t0 := testNow
+	t1 := t0.Add(10 * time.Minute)
+	events := []Event{
+		{Time: t0, Type: EventThreadSelected, Title: "A"},
+		{Time: t1, Type: EventThreadSelected, Title: "B"},
+		{Time: t1.Add(5 * time.Minute), Type: EventThreadSelected, Title: "B"},
+		{Time: t1.Add(15 * time.Minute), Type: EventThreadSelected, Title: "A"},
+		{Time: t1.Add(25 * time.Minute), Type: EventThreadFinished, Title: "A"},
+	}
+	s := mustProject(t, events)
+	if got := s.Threads["A"].Spent; got != 20*time.Minute {
+		t.Fatalf("A spent = %v, want 20m", got)
+	}
+	if got := ThreadSpent(s, "B", t1.Add(25*time.Minute)); got != 15*time.Minute {
+		t.Fatalf("B spent = %v, want 15m", got)
+	}
+	if s.Current != "" || !s.ActiveSince.IsZero() {
+		t.Fatalf("finished thread must stop timing: current=%q since=%v", s.Current, s.ActiveSince)
+	}
+
+	later := t1.Add(50 * time.Minute)
+	s2 := mustProject(t, append(events, Event{Time: later, Type: EventThreadSelected, Title: "B"}))
+	if got := CurrentElapsed(s2, later.Add(5*time.Minute)); got != 5*time.Minute {
+		t.Fatalf("current elapsed = %v, want 5m", got)
+	}
+	if got := ThreadSpent(s2, "B", later.Add(5*time.Minute)); got != 20*time.Minute {
+		t.Fatalf("B total = %v, want 20m", got)
+	}
+
+	// Timestamps that go backwards add nothing instead of subtracting.
+	back := mustProject(t, []Event{
+		{Time: t1, Type: EventThreadSelected, Title: "X"},
+		{Time: t0, Type: EventThreadSelected, Title: "Y"},
+	})
+	if got := back.Threads["X"].Spent; got != 0 {
+		t.Fatalf("X spent with backwards clock = %v, want 0", got)
+	}
+}
+
+func TestFormatDuration(t *testing.T) {
+	cases := []struct {
+		d    time.Duration
+		want string
+	}{
+		{0, "0s"},
+		{-time.Second, "0s"},
+		{45 * time.Second, "45s"},
+		{5*time.Minute + 30*time.Second, "5m30s"},
+		{2*time.Hour + 15*time.Minute, "2h15m"},
+	}
+	for _, c := range cases {
+		if got := FormatDuration(c.d); got != c.want {
+			t.Errorf("FormatDuration(%v) = %q, want %q", c.d, got, c.want)
+		}
+	}
+}
+
+func TestFormatClock(t *testing.T) {
+	cases := []struct {
+		d    time.Duration
+		want string
+	}{
+		{0, "00:00"},
+		{-time.Minute, "00:00"},
+		{45 * time.Second, "00:00"},
+		{30 * time.Minute, "00:30"},
+		{time.Hour + 34*time.Minute + 20*time.Second, "01:34"},
+		{2*time.Hour + 15*time.Minute, "02:15"},
+		{100*time.Hour + 5*time.Minute, "100:05"},
+	}
+	for _, c := range cases {
+		if got := formatClock(c.d); got != c.want {
+			t.Errorf("formatClock(%v) = %q, want %q", c.d, got, c.want)
+		}
 	}
 }
