@@ -4,11 +4,8 @@ package cli
 import (
 	"bufio"
 	"encoding/json"
-	"errors"
 	"fmt"
 	"io"
-	"os/exec"
-	"slices"
 	"strconv"
 	"strings"
 	"time"
@@ -28,56 +25,47 @@ type Options struct {
 type command interface{ isCommand() }
 
 type (
-	cmdHelp    struct{}
-	cmdNote    struct{ text string }
-	cmdCapture struct{}
-	cmdPick    struct{}
-	cmdNotes   struct{}
-	cmdFinish  struct{ title string }
-	cmdSelect  struct{ title string }
-	cmdSave    struct{ context string }
-	cmdShow    struct{}
-	cmdList    struct{ all bool }
-	cmdInbox   struct{ all bool }
-	cmdDone    struct{ index int }
-	cmdWrap    struct{}
-	cmdReview  struct{}
-	cmdStatus  struct{ json bool }
+	cmdHelp   struct{}
+	cmdNote   struct{ text string }
+	cmdFinish struct{ title string }
+	cmdSelect struct{ title string }
+	cmdSave   struct{ context string }
+	cmdShow   struct{}
+	cmdList   struct{ all, titles bool }
+	cmdInbox  struct{ all bool }
+	cmdDone   struct{ index int }
+	cmdWrap   struct{}
+	cmdReview struct{}
+	cmdStatus struct{ json bool }
 )
 
-func (cmdHelp) isCommand()    {}
-func (cmdNote) isCommand()    {}
-func (cmdCapture) isCommand() {}
-func (cmdPick) isCommand()    {}
-func (cmdNotes) isCommand()   {}
-func (cmdFinish) isCommand()  {}
-func (cmdSelect) isCommand()  {}
-func (cmdSave) isCommand()    {}
-func (cmdShow) isCommand()    {}
-func (cmdList) isCommand()    {}
-func (cmdInbox) isCommand()   {}
-func (cmdDone) isCommand()    {}
-func (cmdWrap) isCommand()    {}
-func (cmdReview) isCommand()  {}
-func (cmdStatus) isCommand()  {}
+func (cmdHelp) isCommand()   {}
+func (cmdNote) isCommand()   {}
+func (cmdFinish) isCommand() {}
+func (cmdSelect) isCommand() {}
+func (cmdSave) isCommand()   {}
+func (cmdShow) isCommand()   {}
+func (cmdList) isCommand()   {}
+func (cmdInbox) isCommand()  {}
+func (cmdDone) isCommand()   {}
+func (cmdWrap) isCommand()   {}
+func (cmdReview) isCommand() {}
+func (cmdStatus) isCommand() {}
 
 const usage = `usage: ctx <command> [args]
 
   note <text...>        append a line to the inbox
-  capture               open rofi to capture a line into the inbox
-  pick                  open rofi to select/create a thread (Alt+Enter finishes)
-  notes                 open rofi to complete a note or add a new one
-  finish [title...]     end a thread (rofi picker when no title)
+  finish <title...>     end a thread
   start <title...>      select a thread, creating it when missing
   switch <title...>     alias for start
   save <context...>     replace the current thread context
   show                  print the current thread
-  list [--all]          list threads newest first (--all includes finished)
+  list [--all] [--titles] list threads newest first (--titles one per line)
   inbox [--all]         list inbox items (--all includes done)
   done <n>              mark the n-th open inbox item done
   wrap                  record learned / stuck / next (three lines on stdin)
   review                print open inbox items and recent learned notes
-  status [--json]       print the compact bar status
+  status [--json]       print current status (elapsed / spent in JSON)
 `
 
 // Run parses args and executes one ctx command.
@@ -102,16 +90,7 @@ func parse(args []string) (command, error) {
 			return nil, fmt.Errorf("note: %w", err)
 		}
 		return cmdNote{text: text}, nil
-	case "capture":
-		return cmdCapture{}, nil
-	case "pick":
-		return cmdPick{}, nil
-	case "notes":
-		return cmdNotes{}, nil
 	case "finish":
-		if len(args) == 1 {
-			return cmdFinish{}, nil
-		}
 		title, err := oneLine(args[1:])
 		if err != nil {
 			return nil, fmt.Errorf("finish: %w", err)
@@ -132,13 +111,18 @@ func parse(args []string) (command, error) {
 	case "show":
 		return cmdShow{}, nil
 	case "list":
-		if len(args) == 1 {
-			return cmdList{}, nil
+		var list cmdList
+		for _, arg := range args[1:] {
+			switch arg {
+			case "--all":
+				list.all = true
+			case "--titles":
+				list.titles = true
+			default:
+				return nil, fmt.Errorf("list: usage: ctx list [--all] [--titles]")
+			}
 		}
-		if len(args) == 2 && args[1] == "--all" {
-			return cmdList{all: true}, nil
-		}
-		return nil, fmt.Errorf("list: usage: ctx list [--all]")
+		return list, nil
 	case "inbox":
 		if len(args) == 1 {
 			return cmdInbox{}, nil
@@ -192,12 +176,6 @@ func execute(cmd command, opts Options) error {
 		return err
 	case cmdNote:
 		return addNote(c.text, opts)
-	case cmdCapture:
-		return runCapture(opts)
-	case cmdPick:
-		return runPick(opts)
-	case cmdNotes:
-		return runNotes(opts)
 	case cmdFinish:
 		return runFinish(c.title, opts)
 	case cmdSelect:
@@ -207,7 +185,7 @@ func execute(cmd command, opts Options) error {
 	case cmdShow:
 		return runShow(opts)
 	case cmdList:
-		return runList(c.all, opts)
+		return runList(c, opts)
 	case cmdInbox:
 		return runInbox(c.all, opts)
 	case cmdDone:
@@ -271,132 +249,6 @@ func addNote(text string, opts Options) error {
 	}
 	_, err = fmt.Fprintf(opts.Stdout, "noted: %s\n", text)
 	return err
-}
-
-func runCapture(opts Options) error {
-	res, err := promptRofi(opts, rofiPrompt{Prompt: "ctx note >"})
-	if err != nil {
-		return err
-	}
-	text := normalizeLine(res.Text)
-	if text == "" {
-		return nil
-	}
-	return addNote(text, opts)
-}
-
-func runPick(opts Options) error {
-	cur, err := load(opts)
-	if err != nil {
-		return err
-	}
-	res, err := promptRofi(opts, rofiPrompt{
-		Prompt:     "ctx thread >",
-		Candidates: threadTitles(cur.state),
-		CustomKey:  "Alt+Return",
-	})
-	if err != nil || res.Text == "" {
-		return err
-	}
-	title := normalizeLine(res.Text)
-	if title == "" {
-		return nil
-	}
-	if res.Custom {
-		return finishThread(title, cur, opts)
-	}
-	return selectThread(title, cur, opts)
-}
-
-// runNotes offers the open inbox items as rofi candidates and accepts free
-// input: a candidate match completes that note, any other text adds a new one.
-func runNotes(opts Options) error {
-	cur, err := load(opts)
-	if err != nil {
-		return err
-	}
-	open := state.OpenNotes(cur.state)
-	candidates := make([]string, len(open))
-	for i, note := range open {
-		candidates[i] = noteLine(note)
-	}
-	res, err := promptRofi(opts, rofiPrompt{
-		Prompt:     "ctx note >",
-		Candidates: candidates,
-	})
-	if err != nil || res.Text == "" {
-		return err
-	}
-	chosen := normalizeLine(res.Text)
-	if chosen == "" {
-		return nil
-	}
-	if index := slices.Index(candidates, chosen); index >= 0 {
-		note := open[index]
-		ev := state.Event{Time: opts.Now, Type: state.EventNoteDone, NoteID: note.ID}
-		if _, err := record(opts, ev); err != nil {
-			return err
-		}
-		_, err = fmt.Fprintf(opts.Stdout, "done: %s\n", noteLine(note))
-		return err
-	}
-	return addNote(chosen, opts)
-}
-
-type rofiPrompt struct {
-	Prompt     string
-	Candidates []string
-	NoCustom   bool
-	// CustomKey binds rofi -kb-custom-1 (e.g. "Alt+Return"); pressing it
-	// exits with code 10 and sets rofiResult.Custom.
-	CustomKey string
-}
-
-type rofiResult struct {
-	Text   string
-	Custom bool
-}
-
-func promptRofi(opts Options, req rofiPrompt) (rofiResult, error) {
-	args := []string{"-dmenu", "-no-fixed-num-lines", "-p", req.Prompt}
-	if req.NoCustom {
-		args = append(args, "-no-custom")
-	}
-	if req.CustomKey != "" {
-		args = append(args, "-kb-custom-1", req.CustomKey)
-	}
-	cmd := exec.Command("rofi", args...)
-	if len(req.Candidates) > 0 {
-		cmd.Stdin = strings.NewReader(strings.Join(req.Candidates, "\n") + "\n")
-	}
-	var out strings.Builder
-	cmd.Stdout = &out
-	cmd.Stderr = opts.Stderr
-	custom := false
-	if err := cmd.Run(); err != nil {
-		var exitErr *exec.ExitError
-		if !errors.As(err, &exitErr) {
-			return rofiResult{}, fmt.Errorf("run rofi: %w", err)
-		}
-		switch exitErr.ExitCode() {
-		case 1:
-			return rofiResult{}, nil // rofi reports cancellation as exit code 1
-		case 10:
-			custom = true // -kb-custom-1 fired; the selection is still on stdout
-		default:
-			return rofiResult{}, fmt.Errorf("run rofi: %w", err)
-		}
-	}
-	return rofiResult{Text: strings.TrimRight(out.String(), "\r\n"), Custom: custom}, nil
-}
-
-func threadTitles(s state.State) []string {
-	summaries := state.Summaries(s)
-	titles := make([]string, len(summaries))
-	for i, summary := range summaries {
-		titles[i] = summary.Title
-	}
-	return titles
 }
 
 func selectThread(title string, cur loaded, opts Options) error {
@@ -477,14 +329,22 @@ func printThread(w io.Writer, s state.State, title string, now time.Time) error 
 	return err
 }
 
-func runList(all bool, opts Options) error {
+func runList(c cmdList, opts Options) error {
 	cur, err := load(opts)
 	if err != nil {
 		return err
 	}
 	summaries := state.Summaries(cur.state)
-	if all {
+	if c.all {
 		summaries = state.AllSummaries(cur.state)
+	}
+	if c.titles {
+		for _, summary := range summaries {
+			if _, err := fmt.Fprintln(opts.Stdout, summary.Title); err != nil {
+				return err
+			}
+		}
+		return nil
 	}
 	if len(summaries) == 0 {
 		_, err = fmt.Fprintln(opts.Stdout, "no threads")
@@ -679,23 +539,7 @@ func runFinish(title string, opts Options) error {
 	if err != nil {
 		return err
 	}
-	if title != "" {
-		return finishThread(title, cur, opts)
-	}
-	candidates := threadTitles(cur.state)
-	if len(candidates) == 0 {
-		_, err = fmt.Fprintln(opts.Stdout, "no threads")
-		return err
-	}
-	res, err := promptRofi(opts, rofiPrompt{
-		Prompt:     "ctx finish >",
-		Candidates: candidates,
-		NoCustom:   true,
-	})
-	if err != nil || res.Text == "" {
-		return err
-	}
-	return finishThread(normalizeLine(res.Text), cur, opts)
+	return finishThread(title, cur, opts)
 }
 
 func finishThread(title string, cur loaded, opts Options) error {
