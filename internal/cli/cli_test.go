@@ -3,6 +3,7 @@ package cli
 import (
 	"bytes"
 	"encoding/json"
+	"fmt"
 	"os"
 	"path/filepath"
 	"strings"
@@ -105,21 +106,14 @@ func TestRunInboxAndDone(t *testing.T) {
 	}
 }
 
-func TestRunWrapAndReview(t *testing.T) {
+func TestRunReviewListsInbox(t *testing.T) {
 	dir := t.TempDir()
-	opts, out, errOut := testOptions(dir, "learned X\nstuck Y\nnext Z\n")
-	mustRun(t, opts, "start", "write RFC")
-	mustRun(t, opts, "wrap")
-	if !strings.Contains(out.String(), "wrote ") {
-		t.Fatalf("wrap output = %q (stderr %q)", out.String(), errOut.String())
-	}
-	if !strings.Contains(errOut.String(), "learned") {
-		t.Fatalf("wrap prompts = %q", errOut.String())
-	}
+	opts, out, _ := testOptions(dir, "")
+	mustRun(t, opts, "note", "open item")
 
 	out.Reset()
 	mustRun(t, opts, "review")
-	for _, want := range []string{"learned X", "2026-12-19"} {
+	for _, want := range []string{"== inbox ==", "1. ", "open item"} {
 		if !strings.Contains(out.String(), want) {
 			t.Fatalf("review output missing %q: %q", want, out.String())
 		}
@@ -146,12 +140,156 @@ func TestParseRejectsBadInput(t *testing.T) {
 		{"status", "--nope"},
 		{"list", "--nope"},
 		{"inbox", "--nope"},
+		{"wrap", "--learned"},
+		{"wrap", "--bogus", "x"},
+		{"wrap", "--next", "a", "--next", "b"},
+		{"digest", "--nope"},
+		{"digest", "--date"},
+		{"digest", "--date", "2026/12/19"},
+		{"digest", "--sessions"},
+		{"digest", "--day", "--week"},
 		{"unknown"},
 	}
 	for _, args := range cases {
 		if _, err := parse(args); err == nil {
 			t.Errorf("parse(%v) succeeded, want error", args)
 		}
+	}
+}
+
+func TestRunDigestWriteAndIdempotent(t *testing.T) {
+	dir := t.TempDir()
+	opts, out, _ := testOptions(dir, "")
+	mustRun(t, opts, "start", "write RFC")
+	mustRun(t, opts, "note", "capture one")
+	opts.Now = testNow.Add(2 * time.Hour)
+
+	out.Reset()
+	mustRun(t, opts, "digest", "--day")
+	for _, want := range []string{"### threads", "write RFC", "capture one"} {
+		if !strings.Contains(out.String(), want) {
+			t.Fatalf("digest output missing %q: %q", want, out.String())
+		}
+	}
+
+	out.Reset()
+	mustRun(t, opts, "digest", "--day", "--write")
+	if !strings.Contains(out.String(), filepath.Join("daily", "2026-12-19.md")) {
+		t.Fatalf("digest --write output = %q", out.String())
+	}
+	dailyPath := filepath.Join(dir, "daily", "2026-12-19.md")
+	data, err := os.ReadFile(dailyPath)
+	if err != nil {
+		t.Fatalf("read daily note: %v", err)
+	}
+	for _, want := range []string{
+		"# 2026-12-19\n",
+		"<!-- ctx-digest:start -->\n## digest\n",
+		"| write RFC | 1 | 2h00m |",
+		"- 14:32 capture one\n",
+	} {
+		if !strings.Contains(string(data), want) {
+			t.Fatalf("daily note missing %q:\n%s", want, string(data))
+		}
+	}
+
+	mustRun(t, opts, "digest", "--day", "--write")
+	if got := countDigestEvents(t, dir, state.DigestDay, "2026-12-19"); got != 1 {
+		t.Fatalf("digest_recorded events = %d, want 1 after rerun", got)
+	}
+
+	legacy, err := os.OpenFile(dailyPath, os.O_APPEND|os.O_WRONLY, 0o644)
+	if err != nil {
+		t.Fatalf("open daily note: %v", err)
+	}
+	if _, err := legacy.WriteString("\n## 16:32 - legacy\n- learned: X\n"); err != nil {
+		t.Fatalf("append legacy section: %v", err)
+	}
+	if err := legacy.Close(); err != nil {
+		t.Fatalf("close daily note: %v", err)
+	}
+	mustRun(t, opts, "digest", "--day", "--write")
+	data, err = os.ReadFile(dailyPath)
+	if err != nil {
+		t.Fatalf("read daily note: %v", err)
+	}
+	if strings.Count(string(data), "## digest") != 1 || !strings.Contains(string(data), "- learned: X") {
+		t.Fatalf("daily note after rerun = %q", string(data))
+	}
+}
+
+func countDigestEvents(t *testing.T, dir string, period state.DigestPeriod, key string) int {
+	t.Helper()
+	events, err := state.LoadEvents(dir)
+	if err != nil {
+		t.Fatalf("LoadEvents: %v", err)
+	}
+	count := 0
+	for _, ev := range events {
+		if ev.Type == state.EventDigestRecorded && ev.Period == period && ev.Key == key {
+			count++
+		}
+	}
+	return count
+}
+
+func TestRunDigestSessionsSection(t *testing.T) {
+	dir := t.TempDir()
+	opts, out, _ := testOptions(dir, "| 2026-12-19 | dev-obsidian | 1 | 2 | title | `raw/sessions/p.md` |\n")
+	mustRun(t, opts, "digest", "--day", "--sessions", "-")
+	if !strings.Contains(out.String(), "### sessions") || !strings.Contains(out.String(), "dev-obsidian") {
+		t.Fatalf("digest output = %q", out.String())
+	}
+
+	file := filepath.Join(dir, "sessions.md")
+	if err := os.WriteFile(file, []byte("from file\n"), 0o644); err != nil {
+		t.Fatalf("write sessions file: %v", err)
+	}
+	out.Reset()
+	mustRun(t, opts, "digest", "--day", "--sessions", file)
+	if !strings.Contains(out.String(), "from file") {
+		t.Fatalf("digest output from file = %q", out.String())
+	}
+
+	if err := Run([]string{"digest", "--sessions", filepath.Join(dir, "missing.md")}, opts); err == nil || !strings.Contains(err.Error(), "read sessions section") {
+		t.Fatalf("err = %v", err)
+	}
+}
+
+func TestRunDigestWeekWrite(t *testing.T) {
+	dir := t.TempDir()
+	opts, out, _ := testOptions(dir, "")
+	mustRun(t, opts, "digest", "--week", "--date", "2026-12-19", "--write")
+	isoYear, isoWeek := time.Date(2026, 12, 14, 0, 0, 0, 0, testNow.Location()).ISOWeek()
+	key := fmt.Sprintf("%04d-W%02d", isoYear, isoWeek)
+	if !strings.Contains(out.String(), filepath.Join("weekly", key+".md")) {
+		t.Fatalf("weekly digest output = %q (key %s)", out.String(), key)
+	}
+	data, err := os.ReadFile(filepath.Join(dir, "weekly", key+".md"))
+	if err != nil {
+		t.Fatalf("read weekly digest: %v", err)
+	}
+	if want := "# " + key + " digest (2026-12-14 .. 2026-12-20)\n\n"; !strings.HasPrefix(string(data), want) {
+		t.Fatalf("weekly digest = %q, want prefix %q", string(data), want)
+	}
+	if got := countDigestEvents(t, dir, state.DigestWeek, key); got != 1 {
+		t.Fatalf("weekly digest_recorded events = %d, want 1", got)
+	}
+}
+
+func TestRunDigestDateOutsideToday(t *testing.T) {
+	dir := t.TempDir()
+	opts, out, _ := testOptions(dir, "")
+	mustRun(t, opts, "note", "outside")
+	opts.Now = testNow.Add(24 * time.Hour)
+	mustRun(t, opts, "digest", "--day", "--date", "2026-12-19")
+	if !strings.Contains(out.String(), "outside") {
+		t.Fatalf("digest for 2026-12-19 = %q", out.String())
+	}
+	out.Reset()
+	mustRun(t, opts, "digest", "--day", "--date", "2026-12-18")
+	if strings.Contains(out.String(), "outside") {
+		t.Fatalf("digest for 2026-12-18 should not include next-day notes: %q", out.String())
 	}
 }
 

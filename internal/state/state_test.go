@@ -31,7 +31,6 @@ func TestProjectReplaysEventLog(t *testing.T) {
 		{Time: t1, Type: EventNoteAdded, NoteID: "n2", Text: "second"},
 		{Time: t2, Type: EventNoteDone, NoteID: "n1"},
 		{Time: t2, Type: EventThreadSelected, Title: "keep"},
-		{Time: t2, Type: EventWrapRecorded, Thread: "keep", Learned: "read returns state"},
 		{Time: t3, Type: EventThreadFinished, Title: "keep"},
 	}
 	s := mustProject(t, events)
@@ -50,9 +49,6 @@ func TestProjectReplaysEventLog(t *testing.T) {
 	}
 	if !s.Notes[0].DoneAt.Equal(t2) || s.Notes[0].Text != "first" {
 		t.Fatalf("first note = %+v", s.Notes[0])
-	}
-	if len(s.Wraps) != 1 || s.Wraps[0].Learned != "read returns state" || s.Wraps[0].Thread != "keep" {
-		t.Fatalf("wraps = %+v", s.Wraps)
 	}
 	open := OpenNotes(s)
 	if len(open) != 1 || open[0].ID != "n2" {
@@ -187,7 +183,6 @@ func TestApplyDoesNotMutateAndValidates(t *testing.T) {
 		{Time: testNow, Type: "nope"},
 		{Type: EventNoteAdded, NoteID: "n9", Text: "no time"},
 		{Time: testNow, Type: EventContextSaved, Context: "no title"},
-		{Time: testNow, Type: EventWrapRecorded},
 	}
 	for _, ev := range bad {
 		if _, err := Apply(base, ev); err == nil {
@@ -252,43 +247,22 @@ func TestSummariesSortsNewestFirst(t *testing.T) {
 	}
 }
 
-func TestWrapAndReview(t *testing.T) {
+func TestLegacyWrapRecordedEventAccepted(t *testing.T) {
 	dir := t.TempDir()
-	w := Wrap{Learned: "read returns updated state", Stuck: "auth handler location", Next: "read auth handler"}
-	path, err := WriteDailyWrap(dir, testNow, "write RFC", w)
+	line := `{"time":"2026-12-19T14:32:00+08:00","type":"wrap_recorded","thread":"keep","learned":"old","stuck":"s","next":"n"}` + "\n"
+	if err := os.WriteFile(filepath.Join(dir, "events.jsonl"), []byte(line), 0o644); err != nil {
+		t.Fatalf("write events: %v", err)
+	}
+	events, err := LoadEvents(dir)
 	if err != nil {
-		t.Fatalf("WriteDailyWrap: %v", err)
+		t.Fatalf("LoadEvents: %v", err)
 	}
-	wantPath := filepath.Join(dir, "daily", "2026-12-19.md")
-	if path != wantPath {
-		t.Fatalf("path = %q, want %q", path, wantPath)
+	if len(events) != 1 {
+		t.Fatalf("events = %+v, want the legacy line accepted", events)
 	}
-	data, err := os.ReadFile(path)
-	if err != nil {
-		t.Fatalf("read daily note: %v", err)
-	}
-	for _, want := range []string{"## 14:32 - write RFC", "- learned: read returns updated state", "- stuck: auth handler location", "- next: read auth handler"} {
-		if !strings.Contains(string(data), want) {
-			t.Fatalf("daily note missing %q:\n%s", want, string(data))
-		}
-	}
-
-	s := mustProject(t, []Event{
-		{Time: testNow, Type: EventThreadSelected, Title: "write RFC"},
-		{Time: testNow, Type: EventNoteAdded, NoteID: "n1", Text: "open item"},
-		{Time: testNow, Type: EventWrapRecorded, Thread: "write RFC", Learned: w.Learned, Stuck: w.Stuck, Next: w.Next},
-		{Time: testNow.AddDate(0, 0, -10), Type: EventWrapRecorded, Thread: "old", Learned: "old fact"},
-	})
-	review := CollectReview(s, testNow, 7)
-	if len(review.Learned) != 1 || !strings.HasPrefix(review.Learned[0], "2026-12-19 learned: ") || !strings.Contains(review.Learned[0], "read returns updated state") {
-		t.Fatalf("learned = %v", review.Learned)
-	}
-	if len(review.Inbox) != 1 || review.Inbox[0].Text != "open item" {
-		t.Fatalf("inbox = %+v", review.Inbox)
-	}
-	emptyPath, err := WriteDailyWrap(dir, testNow, "", Wrap{})
-	if err != nil || emptyPath != "" {
-		t.Fatalf("empty wrap: path=%q err=%v", emptyPath, err)
+	s := mustProject(t, events)
+	if s.Current != "" || len(s.Threads) != 0 {
+		t.Fatalf("legacy wrap event changed the projection: %+v", s)
 	}
 }
 
@@ -552,5 +526,131 @@ func TestFormatClock(t *testing.T) {
 		if got := formatClock(c.d); got != c.want {
 			t.Errorf("formatClock(%v) = %q, want %q", c.d, got, c.want)
 		}
+	}
+}
+
+func TestDigestRecordedProjection(t *testing.T) {
+	events := []Event{
+		{Time: testNow, Type: EventDigestRecorded, Period: DigestDay, Key: "2026-12-19"},
+		{Time: testNow.Add(time.Minute), Type: EventDigestRecorded, Period: DigestDay, Key: "2026-12-19"},
+		{Time: testNow.Add(2 * time.Minute), Type: EventDigestRecorded, Period: DigestWeek, Key: "2026-W51"},
+	}
+	s := mustProject(t, events)
+	if len(s.Digests) != 2 {
+		t.Fatalf("digests = %+v, want one record per window", s.Digests)
+	}
+	if !HasDigest(s, DigestDay, "2026-12-19") || !HasDigest(s, DigestWeek, "2026-W51") {
+		t.Fatalf("HasDigest = false for recorded windows: %+v", s.Digests)
+	}
+	if HasDigest(s, DigestDay, "2026-12-18") || HasDigest(s, DigestWeek, "2026-12-19") {
+		t.Fatalf("HasDigest = true for an unknown window")
+	}
+}
+
+func TestDigestEventValidation(t *testing.T) {
+	bad := []Event{
+		{Time: testNow, Type: EventDigestRecorded},
+		{Time: testNow, Type: EventDigestRecorded, Period: "month", Key: "2026-12"},
+		{Time: testNow, Type: EventDigestRecorded, Period: DigestDay, Key: "2026-W51"},
+		{Time: testNow, Type: EventDigestRecorded, Period: DigestWeek, Key: "2026-12-19"},
+		{Time: testNow, Type: EventDigestRecorded, Period: DigestWeek, Key: "2026-W00"},
+		{Time: testNow, Type: EventDigestRecorded, Period: DigestWeek, Key: "2026-W54"},
+	}
+	for _, ev := range bad {
+		if err := validateEvent(ev); err == nil {
+			t.Errorf("validateEvent(%+v) succeeded, want error", ev)
+		}
+	}
+}
+
+func TestUpdateDailyDigestKeepsExistingSections(t *testing.T) {
+	dir := t.TempDir()
+	path := filepath.Join(dir, "daily", "2026-12-19.md")
+	if err := os.MkdirAll(filepath.Dir(path), 0o755); err != nil {
+		t.Fatalf("mkdir: %v", err)
+	}
+	if err := os.WriteFile(path, []byte("# 2026-12-19\n\n## 14:32 - legacy\n- learned: L\n"), 0o644); err != nil {
+		t.Fatalf("write daily note: %v", err)
+	}
+	if _, err := UpdateDailyDigest(dir, "2026-12-19", "body one"); err != nil {
+		t.Fatalf("UpdateDailyDigest: %v", err)
+	}
+	data, err := os.ReadFile(path)
+	if err != nil {
+		t.Fatalf("read daily note: %v", err)
+	}
+	content := string(data)
+	for _, want := range []string{
+		"# 2026-12-19\n",
+		digestStartMarker + "\n## digest\n\nbody one\n" + digestEndMarker + "\n",
+		"## 14:32 - legacy\n- learned: L\n",
+	} {
+		if !strings.Contains(content, want) {
+			t.Fatalf("daily note missing %q:\n%s", want, content)
+		}
+	}
+	if strings.Index(content, digestStartMarker) > strings.Index(content, "## 14:32 - legacy") {
+		t.Fatalf("digest block should sit above existing sections:\n%s", content)
+	}
+
+	if _, err := UpdateDailyDigest(dir, "2026-12-19", "body two"); err != nil {
+		t.Fatalf("UpdateDailyDigest rerun: %v", err)
+	}
+	data, err = os.ReadFile(path)
+	if err != nil {
+		t.Fatalf("read daily note: %v", err)
+	}
+	content = string(data)
+	if strings.Count(content, digestStartMarker) != 1 || strings.Contains(content, "body one") || !strings.Contains(content, "body two") {
+		t.Fatalf("rerun should replace the block in place:\n%s", content)
+	}
+	if !strings.Contains(content, "- learned: L") {
+		t.Fatalf("rerun dropped the wrap section:\n%s", content)
+	}
+
+	freshDir := t.TempDir()
+	fresh, err := UpdateDailyDigest(freshDir, "2026-12-19", "fresh body")
+	if err != nil {
+		t.Fatalf("UpdateDailyDigest on fresh dir: %v", err)
+	}
+	freshData, err := os.ReadFile(fresh)
+	if err != nil {
+		t.Fatalf("read fresh daily note: %v", err)
+	}
+	if !strings.HasPrefix(string(freshData), "# 2026-12-19\n\n"+digestStartMarker+"\n") {
+		t.Fatalf("fresh daily note = %q", string(freshData))
+	}
+
+	brokenDir := t.TempDir()
+	brokenPath := filepath.Join(brokenDir, "daily", "2026-12-19.md")
+	if err := os.MkdirAll(filepath.Dir(brokenPath), 0o755); err != nil {
+		t.Fatalf("mkdir: %v", err)
+	}
+	if err := os.WriteFile(brokenPath, []byte("# 2026-12-19\n\n"+digestStartMarker+"\n"), 0o644); err != nil {
+		t.Fatalf("write broken note: %v", err)
+	}
+	if _, err := UpdateDailyDigest(brokenDir, "2026-12-19", "body"); err == nil {
+		t.Fatalf("UpdateDailyDigest succeeded on a note with an unclosed marker")
+	}
+}
+
+func TestWriteWeeklyDigestReplacesFile(t *testing.T) {
+	dir := t.TempDir()
+	path, err := WriteWeeklyDigest(dir, "2026-W51", "first\n")
+	if err != nil {
+		t.Fatalf("WriteWeeklyDigest: %v", err)
+	}
+	if want := filepath.Join(dir, "weekly", "2026-W51.md"); path != want {
+		t.Fatalf("path = %q, want %q", path, want)
+	}
+	if _, err := WriteWeeklyDigest(dir, "2026-W51", "second\n"); err != nil {
+		t.Fatalf("WriteWeeklyDigest rerun: %v", err)
+	}
+	data, err := os.ReadFile(path)
+	if err != nil {
+		t.Fatalf("read weekly digest: %v", err)
+	}
+	if string(data) != "second\n" {
+		t.Fatalf("weekly digest = %q, want replaced content", string(data))
 	}
 }

@@ -1,10 +1,11 @@
 // Package state keeps ctx's external working memory as an append-only event
 // log (events.jsonl) and projects the current state from it.
 //
-// Events are the source of truth: thread selection and context checkpoints,
-// note captures and completions, thread finishes, and end-of-session wraps.
-// State is rebuilt by replaying the whole log; daily/*.md is written by
-// `ctx wrap` as a reading view of wrap events, not as a source.
+// Events are the source of truth: thread selection, pauses, and context
+// checkpoints, note captures and completions, thread finishes, and periodic
+// digests.
+// State is rebuilt by replaying the whole log; daily/*.md and weekly/*.md are
+// reading views of digest events, not sources.
 package state
 
 import (
@@ -15,7 +16,9 @@ import (
 	"maps"
 	"os"
 	"path/filepath"
+	"regexp"
 	"slices"
+	"strconv"
 	"strings"
 	"time"
 )
@@ -28,23 +31,34 @@ const (
 	EventContextSaved   = "context_saved"
 	EventThreadPaused   = "thread_paused"
 	EventThreadFinished = "thread_finished"
-	EventWrapRecorded   = "wrap_recorded"
+	EventDigestRecorded = "digest_recorded"
+)
+
+// legacyEventWrapRecorded appears in logs written before the wrap feature was
+// removed; it is accepted and ignored so old logs still replay.
+const legacyEventWrapRecorded = "wrap_recorded"
+
+// DigestPeriod is the window a digest covers: one local day or one ISO week.
+type DigestPeriod string
+
+const (
+	DigestDay  DigestPeriod = "day"
+	DigestWeek DigestPeriod = "week"
 )
 
 // Event is one line of events.jsonl. Fields are flat so the log stays cheap to
 // read and grep; only the fields named by Type are set, and validateEvent
 // enforces that at the parse boundary.
 type Event struct {
-	Time    time.Time `json:"time"`
-	Type    string    `json:"type"`
-	Title   string    `json:"title,omitempty"`
-	Context string    `json:"context,omitempty"`
-	NoteID  string    `json:"id,omitempty"`
-	Text    string    `json:"text,omitempty"`
-	Thread  string    `json:"thread,omitempty"`
-	Learned string    `json:"learned,omitempty"`
-	Stuck   string    `json:"stuck,omitempty"`
-	Next    string    `json:"next,omitempty"`
+	Time    time.Time    `json:"time"`
+	Type    string       `json:"type"`
+	Title   string       `json:"title,omitempty"`
+	Context string       `json:"context,omitempty"`
+	NoteID  string       `json:"id,omitempty"`
+	Text    string       `json:"text,omitempty"`
+	Thread  string       `json:"thread,omitempty"`
+	Period  DigestPeriod `json:"period,omitempty"`
+	Key     string       `json:"key,omitempty"`
 }
 
 // Note is one inbox item projected from the log.
@@ -65,18 +79,11 @@ type Thread struct {
 	Spent    time.Duration `json:"spent,omitzero"`
 }
 
-// Wrap is the answer to the three end-of-session questions.
-type Wrap struct {
-	Learned string `json:"learned,omitempty"`
-	Stuck   string `json:"stuck,omitempty"`
-	Next    string `json:"next,omitempty"`
-}
-
-// WrapRecord is one Wrap as recorded in the log.
-type WrapRecord struct {
-	Time   time.Time `json:"time"`
-	Thread string    `json:"thread,omitempty"`
-	Wrap
+// DigestRecord is one digest written to disk: which window it summarized.
+type DigestRecord struct {
+	Time   time.Time    `json:"time"`
+	Period DigestPeriod `json:"period"`
+	Key    string       `json:"key"`
 }
 
 // State is the projection of events.jsonl.
@@ -84,7 +91,7 @@ type State struct {
 	Current     string            `json:"current,omitempty"`
 	Threads     map[string]Thread `json:"threads,omitempty"`
 	Notes       []Note            `json:"notes,omitempty"`
-	Wraps       []WrapRecord      `json:"wraps,omitempty"`
+	Digests     []DigestRecord    `json:"digests,omitempty"`
 	ActiveSince time.Time         `json:"activeSince,omitzero"`
 }
 
@@ -93,12 +100,6 @@ type ThreadSummary struct {
 	Title   string
 	Thread  Thread
 	Current bool
-}
-
-// Review is the list of open inbox items and recent learned notes.
-type Review struct {
-	Inbox   []Note
-	Learned []string
 }
 
 // Status is the compact bar state encoded as JSON for eww.
@@ -117,6 +118,34 @@ func snapshotPath(dir string) string { return filepath.Join(dir, "snapshot.json"
 func statePath(dir string) string    { return filepath.Join(dir, "state.json") }
 func inboxPath(dir string) string    { return filepath.Join(dir, "inbox.md") }
 func dailyDir(dir string) string     { return filepath.Join(dir, "daily") }
+func weeklyDir(dir string) string    { return filepath.Join(dir, "weekly") }
+
+const dayKeyLayout = "2006-01-02"
+
+var weekKeyRe = regexp.MustCompile(`^\d{4}-W(\d{2})$`)
+
+// validateDigestKey accepts a day key (YYYY-MM-DD) for period day and an ISO
+// week key (YYYY-Www) for period week.
+func validateDigestKey(period DigestPeriod, key string) error {
+	switch period {
+	case DigestDay:
+		if _, err := time.Parse(dayKeyLayout, key); err != nil {
+			return fmt.Errorf("key %q is not YYYY-MM-DD", key)
+		}
+	case DigestWeek:
+		match := weekKeyRe.FindStringSubmatch(key)
+		if match == nil {
+			return fmt.Errorf("key %q is not YYYY-Www", key)
+		}
+		n, err := strconv.Atoi(match[1])
+		if err != nil || n < 1 || n > 53 {
+			return fmt.Errorf("key %q has no valid ISO week", key)
+		}
+	default:
+		return fmt.Errorf("unknown digest period %q", period)
+	}
+	return nil
+}
 
 func validateEvent(ev Event) error {
 	if ev.Time.IsZero() {
@@ -136,9 +165,10 @@ func validateEvent(ev Event) error {
 			return fmt.Errorf("%s needs title", ev.Type)
 		}
 	case EventThreadPaused:
-	case EventWrapRecorded:
-		if ev.Learned == "" && ev.Stuck == "" && ev.Next == "" {
-			return fmt.Errorf("%s needs at least one answer", ev.Type)
+	case legacyEventWrapRecorded:
+	case EventDigestRecorded:
+		if err := validateDigestKey(ev.Period, ev.Key); err != nil {
+			return fmt.Errorf("%s: %w", ev.Type, err)
 		}
 	default:
 		return fmt.Errorf("unknown event type %q", ev.Type)
@@ -206,12 +236,11 @@ func Apply(s State, ev Event) (State, error) {
 				next.Current = ""
 			}
 		}
-	case EventWrapRecorded:
-		next.Wraps = append(next.Wraps, WrapRecord{
-			Time:   ev.Time,
-			Thread: ev.Thread,
-			Wrap:   Wrap{Learned: ev.Learned, Stuck: ev.Stuck, Next: ev.Next},
-		})
+	case legacyEventWrapRecorded:
+	case EventDigestRecorded:
+		if !HasDigest(next, ev.Period, ev.Key) {
+			next.Digests = append(next.Digests, DigestRecord{Time: ev.Time, Period: ev.Period, Key: ev.Key})
+		}
 	}
 	return next, nil
 }
@@ -279,7 +308,7 @@ func AppendEvent(dir string, ev Event) error {
 
 // snapshotVersion changes whenever the projection rules change; an older
 // snapshot is ignored and the log is replayed from the start.
-const snapshotVersion = 3
+const snapshotVersion = 4
 
 // Snapshot caches the projected state of the log prefix ending at Offset
 // bytes of events.jsonl. It is a derived cache: a missing, stale or corrupt
@@ -545,25 +574,6 @@ func collectSummaries(s State, includeFinished bool) []ThreadSummary {
 	return list
 }
 
-// CollectReview returns open inbox items and learned lines from wraps in the
-// last days.
-func CollectReview(s State, now time.Time, days int) Review {
-	if days < 1 {
-		days = 1
-	}
-	today := time.Date(now.Year(), now.Month(), now.Day(), 0, 0, 0, 0, now.Location())
-	threshold := today.AddDate(0, 0, -(days - 1))
-	review := Review{Inbox: OpenNotes(s)}
-	for _, record := range s.Wraps {
-		if record.Learned == "" || record.Time.Before(threshold) {
-			continue
-		}
-		day := record.Time.Local().Format("2006-01-02")
-		review.Learned = append(review.Learned, day+" learned: "+record.Learned)
-	}
-	return review
-}
-
 // BuildStatus derives the compact eww bar status from the projected state.
 func BuildStatus(s State, now time.Time) Status {
 	title, thread, ok := CurrentThread(s)
@@ -588,47 +598,70 @@ func BuildStatus(s State, now time.Time) Status {
 	return st
 }
 
-// WriteDailyWrap appends one wrap section to daily/YYYY-MM-DD.md as a reading
-// view. It returns an empty path when all three answers are empty.
-func WriteDailyWrap(dir string, now time.Time, thread string, w Wrap) (string, error) {
-	if w.Learned == "" && w.Stuck == "" && w.Next == "" {
-		return "", nil
-	}
-	day := now.Format("2006-01-02")
+// The generated digest lives between these markers in daily/YYYY-MM-DD.md so
+// a rerun replaces it while other sections stay untouched.
+const (
+	digestStartMarker = "<!-- ctx-digest:start -->"
+	digestEndMarker   = "<!-- ctx-digest:end -->"
+)
+
+// WeeklyDigestPath is the weekly digest file for an ISO week key.
+func WeeklyDigestPath(dir, key string) string {
+	return filepath.Join(weeklyDir(dir), key+".md")
+}
+
+// UpdateDailyDigest inserts or replaces the generated digest block in
+// daily/YYYY-MM-DD.md. Sections outside the markers are kept.
+func UpdateDailyDigest(dir, day, body string) (string, error) {
 	path := filepath.Join(dailyDir(dir), day+".md")
-	if err := os.MkdirAll(dailyDir(dir), 0o755); err != nil {
-		return "", fmt.Errorf("create daily dir: %w", err)
+	existing, err := os.ReadFile(path)
+	if err != nil && !errors.Is(err, os.ErrNotExist) {
+		return "", fmt.Errorf("read daily note: %w", err)
 	}
-	_, statErr := os.Stat(path)
-	newFile := errors.Is(statErr, os.ErrNotExist)
-	if statErr != nil && !newFile {
-		return "", fmt.Errorf("stat daily note: %w", statErr)
+	block := digestStartMarker + "\n## digest\n\n" + strings.TrimRight(body, "\n") + "\n" + digestEndMarker + "\n"
+	content, err := upsertDigestBlock(string(existing), day, block)
+	if err != nil {
+		return "", err
 	}
-	var b strings.Builder
-	if newFile {
-		fmt.Fprintf(&b, "# %s\n\n", day)
+	if err := writeFileAtomic(path, []byte(content)); err != nil {
+		return "", fmt.Errorf("write daily note: %w", err)
 	}
-	header := "## " + now.Format("15:04")
-	if thread != "" {
-		header += " - " + thread
+	return path, nil
+}
+
+// upsertDigestBlock places block under the day heading of a fresh note,
+// replaces the marked block in an existing note, or inserts it after the
+// heading when other sections already exist.
+func upsertDigestBlock(existing, day, block string) (string, error) {
+	if strings.TrimSpace(existing) == "" {
+		return "# " + day + "\n\n" + block + "\n", nil
 	}
-	b.WriteString(header + "\n")
-	fields := []struct {
-		label string
-		value string
-	}{
-		{"learned", w.Learned},
-		{"stuck", w.Stuck},
-		{"next", w.Next},
-	}
-	for _, f := range fields {
-		if f.value != "" {
-			fmt.Fprintf(&b, "- %s: %s\n", f.label, f.value)
+	start := strings.Index(existing, digestStartMarker)
+	if start < 0 {
+		heading := "# " + day + "\n"
+		rest, ok := strings.CutPrefix(existing, heading)
+		if !ok {
+			return block + "\n" + existing, nil
 		}
+		rest = strings.TrimLeft(rest, "\n")
+		if rest == "" {
+			return heading + "\n" + block + "\n", nil
+		}
+		return heading + "\n" + block + "\n" + rest, nil
 	}
-	b.WriteString("\n")
-	if err := appendText(path, b.String()); err != nil {
-		return "", fmt.Errorf("append daily note: %w", err)
+	endOffset := strings.Index(existing[start:], digestEndMarker)
+	if endOffset < 0 {
+		return "", fmt.Errorf("daily note has %s without %s", digestStartMarker, digestEndMarker)
+	}
+	end := start + endOffset + len(digestEndMarker)
+	return existing[:start] + block + existing[end:], nil
+}
+
+// WriteWeeklyDigest replaces weekly/YYYY-Www.md with a generated digest.
+func WriteWeeklyDigest(dir, key, text string) (string, error) {
+	path := WeeklyDigestPath(dir, key)
+	if err := writeFileAtomic(path, []byte(text)); err != nil {
+		return "", fmt.Errorf("write weekly digest: %w", err)
 	}
 	return path, nil
 }
@@ -796,12 +829,20 @@ func splitLegacyNote(body string, fallback time.Time) (time.Time, string) {
 	return fallback, body
 }
 
+// HasDigest reports whether the log already recorded a digest for period and
+// key.
+func HasDigest(s State, period DigestPeriod, key string) bool {
+	return slices.ContainsFunc(s.Digests, func(d DigestRecord) bool {
+		return d.Period == period && d.Key == key
+	})
+}
+
 func cloneState(s State) State {
 	return State{
 		Current:     s.Current,
 		Threads:     cloneThreads(s.Threads),
 		Notes:       slices.Clone(s.Notes),
-		Wraps:       slices.Clone(s.Wraps),
+		Digests:     slices.Clone(s.Digests),
 		ActiveSince: s.ActiveSince,
 	}
 }

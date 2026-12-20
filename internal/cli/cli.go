@@ -2,14 +2,15 @@
 package cli
 
 import (
-	"bufio"
 	"encoding/json"
 	"fmt"
 	"io"
+	"os"
 	"strconv"
 	"strings"
 	"time"
 
+	"ctx/internal/digest"
 	"ctx/internal/state"
 )
 
@@ -35,9 +36,14 @@ type (
 	cmdList   struct{ all, titles bool }
 	cmdInbox  struct{ all bool }
 	cmdDone   struct{ index int }
-	cmdWrap   struct{}
 	cmdReview struct{}
 	cmdStatus struct{ json bool }
+	cmdDigest struct {
+		period   state.DigestPeriod
+		date     string
+		sessions string
+		write    bool
+	}
 )
 
 func (cmdHelp) isCommand()   {}
@@ -50,9 +56,9 @@ func (cmdShow) isCommand()   {}
 func (cmdList) isCommand()   {}
 func (cmdInbox) isCommand()  {}
 func (cmdDone) isCommand()   {}
-func (cmdWrap) isCommand()   {}
 func (cmdReview) isCommand() {}
 func (cmdStatus) isCommand() {}
+func (cmdDigest) isCommand() {}
 
 const usage = `usage: ctx <command> [args]
 
@@ -66,9 +72,10 @@ const usage = `usage: ctx <command> [args]
   list [--all] [--titles] list threads newest first (--titles one per line)
   inbox [--all]         list inbox items (--all includes done)
   done <n>              mark the n-th open inbox item done
-  wrap                  record learned / stuck / next (three lines on stdin)
-  review                print open inbox items and recent learned notes
+  review                print open inbox items
   status [--json]       print current status (elapsed / spent in JSON)
+  digest [--day|--week] [--date YYYY-MM-DD] [--sessions <file>] [--write]
+                        summarize one day (default) or ISO week from events
 `
 
 // Run parses args and executes one ctx command.
@@ -148,8 +155,6 @@ func parse(args []string) (command, error) {
 			return nil, fmt.Errorf("done: invalid index %q", args[1])
 		}
 		return cmdDone{index: n}, nil
-	case "wrap":
-		return cmdWrap{}, nil
 	case "review":
 		return cmdReview{}, nil
 	case "status":
@@ -160,6 +165,8 @@ func parse(args []string) (command, error) {
 			return cmdStatus{json: true}, nil
 		}
 		return nil, fmt.Errorf("status: usage: ctx status [--json]")
+	case "digest":
+		return parseDigest(args[1:])
 	default:
 		return nil, fmt.Errorf("unknown command %q", args[0])
 	}
@@ -176,6 +183,49 @@ func oneLine(args []string) (string, error) {
 func normalizeLine(s string) string {
 	return strings.Join(strings.Fields(s), " ")
 }
+
+func parseDigest(args []string) (command, error) {
+	digestCmd := cmdDigest{period: state.DigestDay}
+	seenDay, seenWeek := false, false
+	for i := 0; i < len(args); i++ {
+		switch arg := args[i]; arg {
+		case "--day":
+			if seenWeek {
+				return nil, fmt.Errorf("%s (cannot combine --day and --week)", digestUsage)
+			}
+			seenDay = true
+			digestCmd.period = state.DigestDay
+		case "--week":
+			if seenDay {
+				return nil, fmt.Errorf("%s (cannot combine --day and --week)", digestUsage)
+			}
+			seenWeek = true
+			digestCmd.period = state.DigestWeek
+		case "--date":
+			if i+1 >= len(args) {
+				return nil, fmt.Errorf("%s (missing value for --date)", digestUsage)
+			}
+			i++
+			if _, err := time.Parse("2006-01-02", args[i]); err != nil {
+				return nil, fmt.Errorf("digest: invalid date %q (want YYYY-MM-DD)", args[i])
+			}
+			digestCmd.date = args[i]
+		case "--sessions":
+			if i+1 >= len(args) {
+				return nil, fmt.Errorf("%s (missing value for --sessions)", digestUsage)
+			}
+			i++
+			digestCmd.sessions = args[i]
+		case "--write":
+			digestCmd.write = true
+		default:
+			return nil, fmt.Errorf("%s", digestUsage)
+		}
+	}
+	return digestCmd, nil
+}
+
+const digestUsage = "usage: ctx digest [--day|--week] [--date YYYY-MM-DD] [--sessions <file>] [--write]"
 
 func execute(cmd command, opts Options) error {
 	switch c := cmd.(type) {
@@ -200,12 +250,12 @@ func execute(cmd command, opts Options) error {
 		return runInbox(c.all, opts)
 	case cmdDone:
 		return runDone(c.index, opts)
-	case cmdWrap:
-		return runWrap(opts)
 	case cmdReview:
 		return runReview(opts)
 	case cmdStatus:
 		return runStatus(c.json, opts)
+	case cmdDigest:
+		return runDigest(c, opts)
 	default:
 		panic(fmt.Sprintf("unreachable command %T", cmd))
 	}
@@ -431,117 +481,25 @@ func runDone(index int, opts Options) error {
 	return err
 }
 
-func runWrap(opts Options) error {
-	w, err := readWrapAnswers(opts.Stdin, opts.Stderr)
-	if err != nil {
-		return err
-	}
-	cur, err := load(opts)
-	if err != nil {
-		return err
-	}
-	if w.Learned == "" && w.Stuck == "" && w.Next == "" {
-		_, err = fmt.Fprintln(opts.Stdout, "nothing recorded")
-		return err
-	}
-	ev := state.Event{
-		Time:    opts.Now,
-		Type:    state.EventWrapRecorded,
-		Thread:  cur.state.Current,
-		Learned: w.Learned,
-		Stuck:   w.Stuck,
-		Next:    w.Next,
-	}
-	if _, err := record(opts, ev); err != nil {
-		return err
-	}
-	path, err := state.WriteDailyWrap(opts.Dir, opts.Now, cur.state.Current, w)
-	if err != nil {
-		return err
-	}
-	_, err = fmt.Fprintf(opts.Stdout, "wrote %s\n", path)
-	return err
-}
-
-func readWrapAnswers(r io.Reader, prompt io.Writer) (state.Wrap, error) {
-	scanner := bufio.NewScanner(r)
-	ask := func(label string) (string, error) {
-		if _, err := fmt.Fprintf(prompt, "%s (optional)> ", label); err != nil {
-			return "", err
-		}
-		if !scanner.Scan() {
-			if err := scanner.Err(); err != nil {
-				return "", fmt.Errorf("read wrap answer: %w", err)
-			}
-			return "", nil
-		}
-		return normalizeLine(scanner.Text()), nil
-	}
-	var w state.Wrap
-	var err error
-	if w.Learned, err = ask("learned"); err != nil {
-		return state.Wrap{}, err
-	}
-	if w.Stuck, err = ask("stuck"); err != nil {
-		return state.Wrap{}, err
-	}
-	if w.Next, err = ask("next"); err != nil {
-		return state.Wrap{}, err
-	}
-	return w, nil
-}
-
 func runReview(opts Options) error {
 	cur, err := load(opts)
 	if err != nil {
 		return err
 	}
-	review := state.CollectReview(cur.state, opts.Now, 7)
+	notes := state.OpenNotes(cur.state)
 	if _, err := fmt.Fprintln(opts.Stdout, "== inbox =="); err != nil {
 		return err
 	}
-	if len(review.Inbox) == 0 {
-		if _, err := fmt.Fprintln(opts.Stdout, "(empty)"); err != nil {
-			return err
-		}
+	if len(notes) == 0 {
+		_, err = fmt.Fprintln(opts.Stdout, "(empty)")
+		return err
 	}
-	for i, note := range review.Inbox {
+	for i, note := range notes {
 		if _, err := fmt.Fprintf(opts.Stdout, "%d. %s\n", i+1, noteLine(note)); err != nil {
 			return err
 		}
 	}
-	if _, err := fmt.Fprintln(opts.Stdout, "== learned (last 7 days) =="); err != nil {
-		return err
-	}
-	if len(review.Learned) == 0 {
-		if _, err := fmt.Fprintln(opts.Stdout, "(none)"); err != nil {
-			return err
-		}
-	}
-	for _, line := range review.Learned {
-		if _, err := fmt.Fprintln(opts.Stdout, line); err != nil {
-			return err
-		}
-	}
 	return nil
-}
-
-func runPause(opts Options) error {
-	cur, err := load(opts)
-	if err != nil {
-		return err
-	}
-	if cur.state.Current == "" {
-		_, err = fmt.Fprintln(opts.Stdout, "no active thread")
-		return err
-	}
-	title := cur.state.Current
-	ev := state.Event{Time: opts.Now, Type: state.EventThreadPaused}
-	if _, err := record(opts, ev); err != nil {
-		return err
-	}
-	_, err = fmt.Fprintf(opts.Stdout, "paused: %s\n", title)
-	return err
 }
 
 func runStatus(asJSON bool, opts Options) error {
@@ -559,6 +517,110 @@ func runStatus(asJSON bool, opts Options) error {
 		return fmt.Errorf("encode status: %w", err)
 	}
 	_, err = fmt.Fprintf(opts.Stdout, "%s\n", data)
+	return err
+}
+
+func runDigest(c cmdDigest, opts Options) error {
+	day := opts.Now
+	if c.date != "" {
+		parsed, err := time.Parse("2006-01-02", c.date)
+		if err != nil {
+			return fmt.Errorf("digest: invalid date %q (want YYYY-MM-DD)", c.date)
+		}
+		local := opts.Now.Location()
+		day = time.Date(parsed.Year(), parsed.Month(), parsed.Day(), 0, 0, 0, 0, local)
+	}
+	window := digest.DayWindow(day)
+	if c.period == state.DigestWeek {
+		window = digest.WeekWindow(day)
+	}
+	sessionsMD, err := readSessionsSection(c.sessions, opts.Stdin)
+	if err != nil {
+		return err
+	}
+	events, err := state.LoadEvents(opts.Dir)
+	if err != nil {
+		return err
+	}
+	report, err := digest.Build(events, window, sessionsMD, opts.Now)
+	if err != nil {
+		return err
+	}
+	body := digest.Render(report)
+	if !c.write {
+		_, err = fmt.Fprintln(opts.Stdout, body)
+		return err
+	}
+	path, err := writeDigest(opts, window, body)
+	if err != nil {
+		return err
+	}
+	_, err = fmt.Fprintf(opts.Stdout, "wrote %s\n", path)
+	return err
+}
+
+// readSessionsSection reads the markdown another tool prepared for the
+// sessions section; "-" reads stdin and an empty path means no section.
+func readSessionsSection(path string, stdin io.Reader) (string, error) {
+	if path == "" {
+		return "", nil
+	}
+	var data []byte
+	var err error
+	if path == "-" {
+		data, err = io.ReadAll(stdin)
+	} else {
+		data, err = os.ReadFile(path)
+	}
+	if err != nil {
+		return "", fmt.Errorf("read sessions section: %w", err)
+	}
+	return string(data), nil
+}
+
+// writeDigest writes the reading view and records digest_recorded once per
+// window.
+func writeDigest(opts Options, window digest.Window, body string) (string, error) {
+	var path string
+	var err error
+	if window.Period == state.DigestDay {
+		path, err = state.UpdateDailyDigest(opts.Dir, window.Key, body)
+	} else {
+		text := fmt.Sprintf("# %s digest (%s .. %s)\n\n%s\n", window.Key,
+			window.Start.Format("2006-01-02"), window.End.AddDate(0, 0, -1).Format("2006-01-02"), body)
+		path, err = state.WriteWeeklyDigest(opts.Dir, window.Key, text)
+	}
+	if err != nil {
+		return "", err
+	}
+	cur, err := load(opts)
+	if err != nil {
+		return "", err
+	}
+	if !state.HasDigest(cur.state, window.Period, window.Key) {
+		ev := state.Event{Time: opts.Now, Type: state.EventDigestRecorded, Period: window.Period, Key: window.Key}
+		if _, err := record(opts, ev); err != nil {
+			return "", err
+		}
+	}
+	return path, nil
+}
+
+func runPause(opts Options) error {
+	cur, err := load(opts)
+	if err != nil {
+		return err
+	}
+	if cur.state.Current == "" {
+		_, err = fmt.Fprintln(opts.Stdout, "no active thread")
+		return err
+	}
+	title := cur.state.Current
+	ev := state.Event{Time: opts.Now, Type: state.EventThreadPaused}
+	if _, err := record(opts, ev); err != nil {
+		return err
+	}
+	_, err = fmt.Fprintf(opts.Stdout, "paused: %s\n", title)
 	return err
 }
 
