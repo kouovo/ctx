@@ -51,6 +51,7 @@ export CTX_DIR="$HOME/notes/ctx"
 ```text
 ctx note <text...>        append a line to the inbox
 ctx finish <title...>     end a thread
+ctx pause                 clear the current thread without finishing it
 ctx start <title...>      select a thread, creating it when missing
 ctx switch <title...>     alias for start
 ctx save <context...>     replace the current thread context
@@ -89,10 +90,11 @@ single spaces.
 
 - `ctx-capture` prompts with `ctx note >` and appends the entered line to the
   inbox.
-- `ctx-pick` lists active threads (`ctx list --titles`). Selecting one switches
-  to it; typing a new title selects it, creating the thread when missing.
-  `Alt+Return` (`rofi -kb-custom-1`, exit code 10) finishes the selected thread
-  instead of switching to it.
+- `ctx-pick` lists active threads (`ctx list --titles`), plus a trailing
+  `-- pause --` entry while a thread is current that runs `ctx pause` to clear
+  the selection. Selecting a thread switches to it; typing a new title selects
+  it, creating the thread when missing. `Alt+Return` (`rofi -kb-custom-1`, exit
+  code 10) finishes the selected thread instead of switching to it.
 - `ctx-notes` lists open inbox items as `YYYY-MM-DD HH:MM text`. Picking a
   candidate marks that note done; typing any other line adds a new inbox note.
 - `ctx-finish` lists active threads and finishes the chosen one (custom input
@@ -122,6 +124,7 @@ Each line is `{"time": ..., "type": ..., ...}`:
 {"time":"2026-12-19T14:32:00+08:00","type":"context_saved","title":"write RFC","context":"stuck on auth"}
 {"time":"2026-12-19T14:32:00+08:00","type":"note_added","id":"n1","text":"add cli"}
 {"time":"2026-12-19T14:33:00+08:00","type":"note_done","id":"n1"}
+{"time":"2026-12-19T14:33:30+08:00","type":"thread_paused"}
 {"time":"2026-12-19T14:34:00+08:00","type":"thread_finished","title":"write RFC"}
 {"time":"2026-12-19T14:35:00+08:00","type":"wrap_recorded","thread":"write RFC","learned":"...","stuck":"...","next":"..."}
 ```
@@ -130,8 +133,12 @@ Projection rules (`internal/state`):
 
 - `thread_selected` creates the thread when missing, reopens it when finished,
   and selects it; `context_saved` replaces context and bumps `updated`;
-  `thread_finished` stamps `finished` and clears the selection when the thread
-  was current. `list` shows active threads, `list --all` adds finished.
+  `thread_paused` closes the current timing segment and clears the selection
+  without finishing the thread (`ctx pause` is a no-op when nothing is
+  selected; selecting the thread again resumes its `spent` total and restarts
+  the current `elapsed`); `thread_finished` stamps `finished` and clears the
+  selection when the thread was current. `list` shows active threads,
+  `list --all` adds finished.
 - `note_added` appends a note; `note_done` marks it done (idempotent).
   `inbox` shows open notes, `inbox --all` includes done.
 - `wrap_recorded` keeps end-of-session answers for `review` (last 7 days).
@@ -139,9 +146,11 @@ Projection rules (`internal/state`):
   `activeSince`, leaving or finishing it adds `now - activeSince` to that
   thread's `spent`, and re-selecting the current thread keeps the timer running.
   `show` / `list` print the total, `status --json` adds `elapsed` and `spent`
-  strings as HH:MM; timestamps that go backwards add nothing instead of subtracting. If
-  the machine is idle while a thread is current, that time still counts (no
-  pause events).
+  strings as HH:MM (`spent` is the thread total; `elapsed` is the current
+  segment and resets to zero when the thread is selected again); timestamps
+  that go backwards add nothing instead of subtracting. If
+  the machine is idle while a thread is current, that time still counts; only
+  an explicit `ctx pause` stops it.
 
 ## Optional desktop integration
 

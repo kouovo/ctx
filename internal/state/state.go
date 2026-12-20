@@ -26,6 +26,7 @@ const (
 	EventNoteDone       = "note_done"
 	EventThreadSelected = "thread_selected"
 	EventContextSaved   = "context_saved"
+	EventThreadPaused   = "thread_paused"
 	EventThreadFinished = "thread_finished"
 	EventWrapRecorded   = "wrap_recorded"
 )
@@ -134,6 +135,7 @@ func validateEvent(ev Event) error {
 		if ev.Title == "" {
 			return fmt.Errorf("%s needs title", ev.Type)
 		}
+	case EventThreadPaused:
 	case EventWrapRecorded:
 		if ev.Learned == "" && ev.Stuck == "" && ev.Next == "" {
 			return fmt.Errorf("%s needs at least one answer", ev.Type)
@@ -186,6 +188,10 @@ func Apply(s State, ev Event) (State, error) {
 		thread.Context = ev.Context
 		thread.Updated = ev.Time
 		next.Threads[ev.Title] = thread
+	case EventThreadPaused:
+		closeSegment(&next, ev.Time)
+		next.ActiveSince = time.Time{}
+		next.Current = ""
 	case EventThreadFinished:
 		thread, ok := next.Threads[ev.Title]
 		if !ok {
@@ -273,7 +279,7 @@ func AppendEvent(dir string, ev Event) error {
 
 // snapshotVersion changes whenever the projection rules change; an older
 // snapshot is ignored and the log is replayed from the start.
-const snapshotVersion = 2
+const snapshotVersion = 3
 
 // Snapshot caches the projected state of the log prefix ending at Offset
 // bytes of events.jsonl. It is a derived cache: a missing, stale or corrupt

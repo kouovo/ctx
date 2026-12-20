@@ -109,6 +109,55 @@ func TestFinishIsIdempotentAndKeepsThread(t *testing.T) {
 	}
 }
 
+func TestPauseClosesSegmentAndResumes(t *testing.T) {
+	t0 := testNow
+	t1 := t0.Add(10 * time.Minute)
+	t2 := t0.Add(25 * time.Minute)
+	s := mustProject(t, []Event{
+		{Time: t0, Type: EventThreadSelected, Title: "A"},
+		{Time: t1, Type: EventThreadPaused},
+	})
+	if s.Current != "" || !s.ActiveSince.IsZero() {
+		t.Fatalf("paused state: current=%q since=%v", s.Current, s.ActiveSince)
+	}
+	if got := ThreadSpent(s, "A", t2); got != 10*time.Minute {
+		t.Fatalf("A spent while paused = %v, want 10m", got)
+	}
+	if got := len(Summaries(s)); got != 1 {
+		t.Fatalf("paused thread should stay active, summaries=%d", got)
+	}
+
+	resumed := mustProject(t, []Event{
+		{Time: t0, Type: EventThreadSelected, Title: "A"},
+		{Time: t1, Type: EventThreadPaused},
+		{Time: t2, Type: EventThreadSelected, Title: "A"},
+	})
+	if resumed.Current != "A" || !resumed.ActiveSince.Equal(t2) {
+		t.Fatalf("resumed state = %+v", resumed)
+	}
+	later := t2.Add(5 * time.Minute)
+	if got := CurrentElapsed(resumed, later); got != 5*time.Minute {
+		t.Fatalf("current elapsed after resume = %v, want 5m", got)
+	}
+	if got := ThreadSpent(resumed, "A", later); got != 15*time.Minute {
+		t.Fatalf("A total after resume = %v, want 15m", got)
+	}
+}
+
+func TestPauseIsIdempotent(t *testing.T) {
+	s := mustProject(t, []Event{
+		{Time: testNow, Type: EventThreadSelected, Title: "A"},
+		{Time: testNow.Add(time.Minute), Type: EventThreadPaused},
+	})
+	again, err := Apply(s, Event{Time: testNow.Add(time.Hour), Type: EventThreadPaused})
+	if err != nil {
+		t.Fatalf("Apply pause on empty selection: %v", err)
+	}
+	if again.Current != "" || again.Threads["A"].Spent != s.Threads["A"].Spent {
+		t.Fatalf("paused again state = %+v", again)
+	}
+}
+
 func TestApplyDoesNotMutateAndValidates(t *testing.T) {
 	base := State{
 		Current: "a",

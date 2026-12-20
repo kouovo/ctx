@@ -142,6 +142,7 @@ func TestParseRejectsBadInput(t *testing.T) {
 		{"done", "x"},
 		{"done", "0"},
 		{"finish"},
+		{"pause", "extra"},
 		{"status", "--nope"},
 		{"list", "--nope"},
 		{"inbox", "--nope"},
@@ -194,6 +195,55 @@ func TestRunFinishNamedThreadClearsCurrent(t *testing.T) {
 	err := Run([]string{"finish", "missing"}, opts)
 	if err == nil || !strings.Contains(err.Error(), "not found") {
 		t.Fatalf("err = %v", err)
+	}
+}
+
+func TestRunPauseClearsCurrentWithoutFinishing(t *testing.T) {
+	dir := t.TempDir()
+	opts, out, _ := testOptions(dir, "")
+	mustRun(t, opts, "start", "write RFC")
+	mustRun(t, opts, "save", "stuck on auth")
+
+	opts.Now = testNow.Add(10 * time.Minute)
+	out.Reset()
+	mustRun(t, opts, "pause")
+	if !strings.Contains(out.String(), "paused: write RFC") {
+		t.Fatalf("pause output = %q", out.String())
+	}
+
+	out.Reset()
+	mustRun(t, opts, "show")
+	if !strings.Contains(out.String(), "no current thread") {
+		t.Fatalf("show after pause = %q", out.String())
+	}
+
+	out.Reset()
+	mustRun(t, opts, "status", "--json")
+	var status state.Status
+	if err := json.Unmarshal(out.Bytes(), &status); err != nil {
+		t.Fatalf("decode status %q: %v", out.String(), err)
+	}
+	if status.State != "off" || status.Text != "CTX --" {
+		t.Fatalf("status after pause = %+v", status)
+	}
+
+	out.Reset()
+	mustRun(t, opts, "list")
+	if !strings.Contains(out.String(), "write RFC - stuck on auth") || !strings.Contains(out.String(), "spent 10m") {
+		t.Fatalf("list after pause = %q", out.String())
+	}
+
+	out.Reset()
+	mustRun(t, opts, "pause")
+	if !strings.Contains(out.String(), "no active thread") {
+		t.Fatalf("second pause output = %q", out.String())
+	}
+
+	opts.Now = testNow.Add(30 * time.Minute)
+	out.Reset()
+	mustRun(t, opts, "switch", "write RFC")
+	if !strings.Contains(out.String(), "stuck on auth") || !strings.Contains(out.String(), "spent 10m") {
+		t.Fatalf("switch after pause = %q", out.String())
 	}
 }
 

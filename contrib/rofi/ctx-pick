@@ -7,8 +7,18 @@ if [ "$status" -ne 0 ]; then
 	exit "$status"
 fi
 
-if [ -n "$titles" ]; then
-	choice=$(printf '%s\n' "$titles" | rofi -dmenu -no-fixed-num-lines -p 'ctx thread >' -kb-custom-1 Alt+Return)
+pause_label="-- pause --"
+candidates=$titles
+if ctx status --json 2>/dev/null | grep -q '"state":"active"'; then
+	if [ -n "$candidates" ]; then
+		candidates=$(printf '%s\n%s\n' "$candidates" "$pause_label")
+	else
+		candidates=$pause_label
+	fi
+fi
+
+if [ -n "$candidates" ]; then
+	choice=$(printf '%s\n' "$candidates" | rofi -dmenu -no-fixed-num-lines -p 'ctx thread >' -kb-custom-1 Alt+Return)
 else
 	choice=$(rofi -dmenu -no-fixed-num-lines -p 'ctx thread >' -kb-custom-1 Alt+Return < /dev/null)
 fi
@@ -22,6 +32,10 @@ fi
 
 title=$(printf '%s' "$choice" | tr -s '[:space:]' ' ' | sed 's/^ *//; s/ *$//')
 [ -n "$title" ] || exit 0
+
+if [ "$title" = "$pause_label" ]; then
+	exec ctx pause
+fi
 
 if [ "$status" -eq 10 ]; then
 	exec ctx finish "$title"

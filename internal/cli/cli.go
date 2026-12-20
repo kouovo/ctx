@@ -28,6 +28,7 @@ type (
 	cmdHelp   struct{}
 	cmdNote   struct{ text string }
 	cmdFinish struct{ title string }
+	cmdPause  struct{}
 	cmdSelect struct{ title string }
 	cmdSave   struct{ context string }
 	cmdShow   struct{}
@@ -42,6 +43,7 @@ type (
 func (cmdHelp) isCommand()   {}
 func (cmdNote) isCommand()   {}
 func (cmdFinish) isCommand() {}
+func (cmdPause) isCommand()  {}
 func (cmdSelect) isCommand() {}
 func (cmdSave) isCommand()   {}
 func (cmdShow) isCommand()   {}
@@ -56,6 +58,7 @@ const usage = `usage: ctx <command> [args]
 
   note <text...>        append a line to the inbox
   finish <title...>     end a thread
+  pause                 clear the current thread without finishing it
   start <title...>      select a thread, creating it when missing
   switch <title...>     alias for start
   save <context...>     replace the current thread context
@@ -102,6 +105,11 @@ func parse(args []string) (command, error) {
 			return nil, fmt.Errorf("%s: %w", args[0], err)
 		}
 		return cmdSelect{title: title}, nil
+	case "pause":
+		if len(args) != 1 {
+			return nil, fmt.Errorf("pause: usage: ctx pause")
+		}
+		return cmdPause{}, nil
 	case "save":
 		context, err := oneLine(args[1:])
 		if err != nil {
@@ -178,6 +186,8 @@ func execute(cmd command, opts Options) error {
 		return addNote(c.text, opts)
 	case cmdFinish:
 		return runFinish(c.title, opts)
+	case cmdPause:
+		return runPause(opts)
 	case cmdSelect:
 		return runSelect(c.title, opts)
 	case cmdSave:
@@ -514,6 +524,24 @@ func runReview(opts Options) error {
 		}
 	}
 	return nil
+}
+
+func runPause(opts Options) error {
+	cur, err := load(opts)
+	if err != nil {
+		return err
+	}
+	if cur.state.Current == "" {
+		_, err = fmt.Fprintln(opts.Stdout, "no active thread")
+		return err
+	}
+	title := cur.state.Current
+	ev := state.Event{Time: opts.Now, Type: state.EventThreadPaused}
+	if _, err := record(opts, ev); err != nil {
+		return err
+	}
+	_, err = fmt.Fprintf(opts.Stdout, "paused: %s\n", title)
+	return err
 }
 
 func runStatus(asJSON bool, opts Options) error {
