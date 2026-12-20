@@ -102,6 +102,23 @@ type ThreadSummary struct {
 	Current bool
 }
 
+// ThreadCount is how many times one thread was selected within the window.
+type ThreadCount struct {
+	Title string `json:"title"`
+	Count int    `json:"count"`
+}
+
+// Stats is the read-only summary of event activity over the last Days days.
+type Stats struct {
+	Days           int           `json:"days"`
+	Switches       int           `json:"switches"`
+	SwitchesPerDay float64       `json:"switchesPerDay"`
+	ThreadsTouched int           `json:"threadsTouched"`
+	TopThreads     []ThreadCount `json:"topThreads"`
+	Captures       int           `json:"captures"`
+	OpenInbox      int           `json:"openInbox"`
+}
+
 // Status is the compact bar state encoded as JSON for eww.
 type Status struct {
 	Text    string `json:"text"`
@@ -572,6 +589,72 @@ func collectSummaries(s State, includeFinished bool) []ThreadSummary {
 		return strings.Compare(a.Title, b.Title)
 	})
 	return list
+}
+
+const topThreadsLimit = 5
+
+// CollectStats summarizes event activity over the last days days. Switches
+// count thread_selected events that move from a non-empty thread to a
+// different one; re-selecting the current thread or starting from no thread
+// is not a switch. OpenInbox counts the notes left open after all events.
+func CollectStats(events []Event, now time.Time, days int) Stats {
+	if days < 1 {
+		days = 1
+	}
+	today := time.Date(now.Year(), now.Month(), now.Day(), 0, 0, 0, 0, now.Location())
+	threshold := today.AddDate(0, 0, -(days - 1))
+	stats := Stats{Days: days, TopThreads: []ThreadCount{}}
+	current := ""
+	selections := map[string]int{}
+	touched := map[string]bool{}
+	openNotes := map[string]bool{}
+	for _, ev := range events {
+		inWindow := !ev.Time.Before(threshold)
+		switch ev.Type {
+		case EventNoteAdded:
+			openNotes[ev.NoteID] = true
+			if inWindow {
+				stats.Captures++
+			}
+		case EventNoteDone:
+			delete(openNotes, ev.NoteID)
+		case EventThreadFinished:
+			if current == ev.Title {
+				current = ""
+			}
+		case EventThreadSelected:
+			if inWindow {
+				if current != "" && current != ev.Title {
+					stats.Switches++
+				}
+				selections[ev.Title]++
+				touched[ev.Title] = true
+			}
+			current = ev.Title
+		case EventContextSaved:
+			if inWindow {
+				touched[ev.Title] = true
+			}
+		}
+	}
+	stats.OpenInbox = len(openNotes)
+	stats.ThreadsTouched = len(touched)
+	stats.SwitchesPerDay = float64(stats.Switches) / float64(days)
+	top := make([]ThreadCount, 0, len(selections))
+	for title, count := range selections {
+		top = append(top, ThreadCount{Title: title, Count: count})
+	}
+	slices.SortFunc(top, func(a, b ThreadCount) int {
+		if c := b.Count - a.Count; c != 0 {
+			return c
+		}
+		return strings.Compare(a.Title, b.Title)
+	})
+	if len(top) > topThreadsLimit {
+		top = top[:topThreadsLimit]
+	}
+	stats.TopThreads = top
+	return stats
 }
 
 // BuildStatus derives the compact eww bar status from the projected state.

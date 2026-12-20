@@ -61,6 +61,8 @@ ctx inbox [--all]         list inbox items (--all includes done)
 ctx done <n>              mark the n-th open inbox item done
 ctx review                print open inbox items
 ctx status [--json]       print current status (elapsed / spent in JSON)
+ctx stats [--days N] [--json]
+                          summarize event activity (default 7 days)
 ctx digest [--day|--week] [--date YYYY-MM-DD] [--sessions <file>] [--write]
                           summarize one day (default) or ISO week from events
 ```
@@ -152,6 +154,10 @@ Projection rules (`internal/state`):
   for the same window does not add a second record.
 - `wrap_recorded` lines from older logs are accepted and ignored so old logs
   still replay; the wrap command no longer exists.
+- `stats` is a read-only query over the event log: context switches (moves from
+  one non-empty thread to a different one; re-selecting the current thread or
+  starting from no thread does not count), threads touched, top selected
+  threads, captured notes, and open inbox.
 - `digest` computes the recap of one local day or ISO week (Monday to Sunday)
   from the same log: switches, per-thread selections and time spent inside the
   window, notes added and done, and the open inbox at the window end.

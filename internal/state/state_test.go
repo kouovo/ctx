@@ -138,6 +138,13 @@ func TestPauseClosesSegmentAndResumes(t *testing.T) {
 	if got := ThreadSpent(resumed, "A", later); got != 15*time.Minute {
 		t.Fatalf("A total after resume = %v, want 15m", got)
 	}
+	if got := CollectStats([]Event{
+		{Time: t0, Type: EventThreadSelected, Title: "A"},
+		{Time: t1, Type: EventThreadPaused},
+		{Time: t2, Type: EventThreadSelected, Title: "A"},
+	}, later, 1).Switches; got != 0 {
+		t.Fatalf("resuming after pause counted %d switches, want 0", got)
+	}
 }
 
 func TestPauseIsIdempotent(t *testing.T) {
@@ -526,6 +533,47 @@ func TestFormatClock(t *testing.T) {
 		if got := formatClock(c.d); got != c.want {
 			t.Errorf("formatClock(%v) = %q, want %q", c.d, got, c.want)
 		}
+	}
+}
+
+func TestCollectStats(t *testing.T) {
+	old := testNow.AddDate(0, 0, -10)
+	day1 := time.Date(2026, 12, 18, 9, 0, 0, 0, testNow.Location())
+	events := []Event{
+		{Time: old, Type: EventThreadSelected, Title: "A"},
+		{Time: old, Type: EventNoteAdded, NoteID: "n0", Text: "old open"},
+		{Time: day1, Type: EventThreadSelected, Title: "B"},
+		{Time: day1, Type: EventContextSaved, Title: "B", Context: "ctx"},
+		{Time: day1, Type: EventThreadSelected, Title: "B"},
+		{Time: day1, Type: EventNoteAdded, NoteID: "n1", Text: "done"},
+		{Time: day1, Type: EventNoteDone, NoteID: "n1"},
+		{Time: day1, Type: EventNoteAdded, NoteID: "n2", Text: "open"},
+		{Time: testNow, Type: EventThreadSelected, Title: "A"},
+		{Time: testNow, Type: EventThreadSelected, Title: "C"},
+		{Time: testNow, Type: EventThreadFinished, Title: "C"},
+		{Time: testNow, Type: EventThreadSelected, Title: "D"},
+	}
+	stats := CollectStats(events, testNow, 7)
+	if stats.Days != 7 || stats.Switches != 3 {
+		t.Fatalf("stats = %+v", stats)
+	}
+	if diff := stats.SwitchesPerDay - 3.0/7.0; diff > 1e-9 || diff < -1e-9 {
+		t.Fatalf("switches per day = %v", stats.SwitchesPerDay)
+	}
+	if stats.ThreadsTouched != 4 || stats.Captures != 2 || stats.OpenInbox != 2 {
+		t.Fatalf("stats = %+v", stats)
+	}
+	wantTop := []ThreadCount{{"B", 2}, {"A", 1}, {"C", 1}, {"D", 1}}
+	if len(stats.TopThreads) != len(wantTop) {
+		t.Fatalf("top threads = %+v", stats.TopThreads)
+	}
+	for i, want := range wantTop {
+		if stats.TopThreads[i] != want {
+			t.Fatalf("top threads[%d] = %+v, want %+v", i, stats.TopThreads[i], want)
+		}
+	}
+	if empty := CollectStats(nil, testNow, 0); empty.Days != 1 || len(empty.TopThreads) != 0 {
+		t.Fatalf("empty stats = %+v", empty)
 	}
 }
 

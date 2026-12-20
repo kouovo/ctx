@@ -38,6 +38,10 @@ type (
 	cmdDone   struct{ index int }
 	cmdReview struct{}
 	cmdStatus struct{ json bool }
+	cmdStats  struct {
+		days int
+		json bool
+	}
 	cmdDigest struct {
 		period   state.DigestPeriod
 		date     string
@@ -58,6 +62,7 @@ func (cmdInbox) isCommand()  {}
 func (cmdDone) isCommand()   {}
 func (cmdReview) isCommand() {}
 func (cmdStatus) isCommand() {}
+func (cmdStats) isCommand()  {}
 func (cmdDigest) isCommand() {}
 
 const usage = `usage: ctx <command> [args]
@@ -74,6 +79,7 @@ const usage = `usage: ctx <command> [args]
   done <n>              mark the n-th open inbox item done
   review                print open inbox items
   status [--json]       print current status (elapsed / spent in JSON)
+  stats [--days N] [--json] summarize event activity (default 7 days)
   digest [--day|--week] [--date YYYY-MM-DD] [--sessions <file>] [--write]
                         summarize one day (default) or ISO week from events
 `
@@ -165,6 +171,8 @@ func parse(args []string) (command, error) {
 			return cmdStatus{json: true}, nil
 		}
 		return nil, fmt.Errorf("status: usage: ctx status [--json]")
+	case "stats":
+		return parseStats(args[1:])
 	case "digest":
 		return parseDigest(args[1:])
 	default:
@@ -182,6 +190,29 @@ func oneLine(args []string) (string, error) {
 
 func normalizeLine(s string) string {
 	return strings.Join(strings.Fields(s), " ")
+}
+
+func parseStats(args []string) (command, error) {
+	stats := cmdStats{days: 7}
+	for i := 0; i < len(args); i++ {
+		switch arg := args[i]; arg {
+		case "--json":
+			stats.json = true
+		case "--days":
+			if i+1 >= len(args) {
+				return nil, fmt.Errorf("stats: usage: ctx stats [--days N] [--json]")
+			}
+			i++
+			n, err := strconv.Atoi(args[i])
+			if err != nil || n < 1 {
+				return nil, fmt.Errorf("stats: invalid days %q", args[i])
+			}
+			stats.days = n
+		default:
+			return nil, fmt.Errorf("stats: usage: ctx stats [--days N] [--json]")
+		}
+	}
+	return stats, nil
 }
 
 func parseDigest(args []string) (command, error) {
@@ -254,6 +285,8 @@ func execute(cmd command, opts Options) error {
 		return runReview(opts)
 	case cmdStatus:
 		return runStatus(c.json, opts)
+	case cmdStats:
+		return runStats(c, opts)
 	case cmdDigest:
 		return runDigest(c, opts)
 	default:
@@ -518,6 +551,50 @@ func runStatus(asJSON bool, opts Options) error {
 	}
 	_, err = fmt.Fprintf(opts.Stdout, "%s\n", data)
 	return err
+}
+
+func runStats(c cmdStats, opts Options) error {
+	if _, err := load(opts); err != nil {
+		return err
+	}
+	events, err := state.LoadEvents(opts.Dir)
+	if err != nil {
+		return err
+	}
+	stats := state.CollectStats(events, opts.Now, c.days)
+	if !c.json {
+		return printStats(opts.Stdout, stats)
+	}
+	data, err := json.Marshal(stats)
+	if err != nil {
+		return fmt.Errorf("encode stats: %w", err)
+	}
+	_, err = fmt.Fprintf(opts.Stdout, "%s\n", data)
+	return err
+}
+
+func printStats(w io.Writer, s state.Stats) error {
+	top := "(none)"
+	if len(s.TopThreads) > 0 {
+		parts := make([]string, 0, len(s.TopThreads))
+		for _, thread := range s.TopThreads {
+			parts = append(parts, fmt.Sprintf("%s (%d)", thread.Title, thread.Count))
+		}
+		top = strings.Join(parts, ", ")
+	}
+	lines := []string{
+		fmt.Sprintf("last %d days", s.Days),
+		fmt.Sprintf("context switches: %d (avg %.1f/day)", s.Switches, s.SwitchesPerDay),
+		fmt.Sprintf("threads touched: %d", s.ThreadsTouched),
+		"top threads: " + top,
+		fmt.Sprintf("captures: %d, open inbox: %d", s.Captures, s.OpenInbox),
+	}
+	for _, line := range lines {
+		if _, err := fmt.Fprintln(w, line); err != nil {
+			return err
+		}
+	}
+	return nil
 }
 
 func runDigest(c cmdDigest, opts Options) error {

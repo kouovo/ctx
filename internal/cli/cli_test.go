@@ -143,6 +143,10 @@ func TestParseRejectsBadInput(t *testing.T) {
 		{"wrap", "--learned"},
 		{"wrap", "--bogus", "x"},
 		{"wrap", "--next", "a", "--next", "b"},
+		{"stats", "--days"},
+		{"stats", "--days", "0"},
+		{"stats", "--days", "x"},
+		{"stats", "--nope"},
 		{"digest", "--nope"},
 		{"digest", "--date"},
 		{"digest", "--date", "2026/12/19"},
@@ -544,5 +548,35 @@ func TestShowListStatusReportTime(t *testing.T) {
 	}
 	if status.Elapsed != "01:30" || status.Spent != "01:30" {
 		t.Fatalf("status time = %+v", status)
+	}
+}
+
+func TestRunStats(t *testing.T) {
+	dir := t.TempDir()
+	opts, out, _ := testOptions(dir, "")
+	mustRun(t, opts, "start", "write RFC")
+
+	opts.Now = testNow.Add(time.Hour)
+	mustRun(t, opts, "start", "auth")
+
+	out.Reset()
+	mustRun(t, opts, "stats", "--json")
+	var stats state.Stats
+	if err := json.Unmarshal(out.Bytes(), &stats); err != nil {
+		t.Fatalf("decode stats %q: %v", out.String(), err)
+	}
+	if stats.Days != 7 || stats.Switches != 1 || stats.ThreadsTouched != 2 {
+		t.Fatalf("stats = %+v", stats)
+	}
+	if len(stats.TopThreads) != 2 || stats.TopThreads[0].Title != "auth" {
+		t.Fatalf("top threads = %+v", stats.TopThreads)
+	}
+
+	out.Reset()
+	mustRun(t, opts, "stats", "--days", "1")
+	for _, want := range []string{"last 1 days", "context switches: 1", "top threads: auth (1)"} {
+		if !strings.Contains(out.String(), want) {
+			t.Fatalf("stats output missing %q: %q", want, out.String())
+		}
 	}
 }
