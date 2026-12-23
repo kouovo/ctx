@@ -4,6 +4,7 @@ import (
 	"bytes"
 	"encoding/json"
 	"fmt"
+	"io"
 	"os"
 	"path/filepath"
 	"strings"
@@ -119,6 +120,30 @@ func TestRunDoneKeepsIDsStable(t *testing.T) {
 	mustRun(t, opts, "inbox")
 	if out.String() != "n3 2026-12-19 14:32 third\n" {
 		t.Fatalf("inbox = %q", out.String())
+	}
+}
+
+func TestConcurrentNotesGetDistinctIDs(t *testing.T) {
+	const writers = 50
+	dir := t.TempDir()
+	errs := make(chan error, writers)
+	for i := range writers {
+		go func() {
+			opts := Options{Dir: dir, Now: testNow, Stdin: strings.NewReader(""), Stdout: io.Discard, Stderr: io.Discard}
+			errs <- Run([]string{"note", fmt.Sprintf("note %d", i)}, opts)
+		}()
+	}
+	for range writers {
+		if err := <-errs; err != nil {
+			t.Errorf("note: %v", err)
+		}
+	}
+	s, err := state.LoadState(dir)
+	if err != nil {
+		t.Fatalf("LoadState: %v", err)
+	}
+	if len(s.Notes) != writers {
+		t.Fatalf("notes = %d, want %d", len(s.Notes), writers)
 	}
 }
 

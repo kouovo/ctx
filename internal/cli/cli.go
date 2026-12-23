@@ -3,6 +3,7 @@ package cli
 
 import (
 	"encoding/json"
+	"errors"
 	"fmt"
 	"io"
 	"os"
@@ -275,15 +276,15 @@ func execute(cmd command, opts Options) error {
 		_, err := io.WriteString(opts.Stdout, usage)
 		return err
 	case cmdNote:
-		return addNote(c.text, opts)
+		return withLock(opts, func() error { return addNote(c.text, opts) })
 	case cmdFinish:
-		return runFinish(c.title, opts)
+		return withLock(opts, func() error { return runFinish(c.title, opts) })
 	case cmdPause:
-		return runPause(opts)
+		return withLock(opts, func() error { return runPause(opts) })
 	case cmdSelect:
-		return runSelect(c.title, opts)
+		return withLock(opts, func() error { return runSelect(c.title, opts) })
 	case cmdSave:
-		return runSave(c.context, opts)
+		return withLock(opts, func() error { return runSave(c.context, opts) })
 	case cmdShow:
 		return runShow(opts)
 	case cmdList:
@@ -291,7 +292,7 @@ func execute(cmd command, opts Options) error {
 	case cmdInbox:
 		return runInbox(c.all, opts)
 	case cmdDone:
-		return runDone(c.noteID, opts)
+		return withLock(opts, func() error { return runDone(c.noteID, opts) })
 	case cmdReview:
 		return runReview(opts)
 	case cmdStatus:
@@ -303,6 +304,21 @@ func execute(cmd command, opts Options) error {
 	default:
 		panic(fmt.Sprintf("unreachable command %T", cmd))
 	}
+}
+
+// lockWait bounds how long a command waits for another writer. Writers hold the
+// lock for milliseconds, so running into it means a stuck process.
+const lockWait = 5 * time.Second
+
+// withLock runs one read-decide-append sequence as the only writer, so what it
+// decided from the loaded state (such as the next note id) still holds when it
+// appends.
+func withLock(opts Options, run func() error) error {
+	lock, err := state.Lock(opts.Dir, lockWait)
+	if err != nil {
+		return err
+	}
+	return errors.Join(run(), lock.Close())
 }
 
 // loaded is the projected state of the event log at command start.
@@ -324,7 +340,7 @@ func load(opts Options) (loaded, error) {
 }
 
 // record appends one event, then refreshes snapshot.json and returns the
-// projected state after it.
+// projected state after it. Callers run inside withLock.
 func record(opts Options, ev state.Event) (state.State, error) {
 	if err := state.AppendEvent(opts.Dir, ev); err != nil {
 		return state.State{}, err
@@ -639,7 +655,11 @@ func runDigest(c cmdDigest, opts Options) error {
 		_, err = fmt.Fprintln(opts.Stdout, body)
 		return err
 	}
-	path, err := writeDigest(opts, window, body)
+	var path string
+	err = withLock(opts, func() error {
+		path, err = writeDigest(opts, window, body)
+		return err
+	})
 	if err != nil {
 		return err
 	}

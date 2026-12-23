@@ -305,7 +305,8 @@ func parseEvents(data []byte) ([]Event, error) {
 	return events, nil
 }
 
-// AppendEvent validates and appends one line to events.jsonl.
+// AppendEvent validates and appends one line to events.jsonl. Callers that
+// derive ev from loaded state must hold Lock from the load to the append.
 func AppendEvent(dir string, ev Event) error {
 	if err := validateEvent(ev); err != nil {
 		return err

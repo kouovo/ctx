@@ -7,6 +7,7 @@ files under a single data directory.
 ## Requirements
 
 - Go 1.24.1 or newer to build.
+- Linux or macOS (writers are serialized with `flock`).
 
 The core CLI has no desktop dependencies. Optional rofi pickers live in
 `contrib/rofi/` as standalone shell scripts on top of the CLI (see
@@ -142,6 +143,11 @@ Paths are relative to `<data-dir>`:
   `ctx digest --week --write` run.
 - On first run after upgrading from the old layout, `state.json` and `inbox.md`
   are migrated into events and renamed to `*.legacy`.
+
+Commands that write take an exclusive `flock` on `<data-dir>` itself, so
+scripts and agents can call `ctx` in parallel without two notes getting the same
+id. There is no lock file to clean up. A command gives up with an error after
+waiting 5 seconds. Read-only commands do not take the lock.
 
 ## Events
 
