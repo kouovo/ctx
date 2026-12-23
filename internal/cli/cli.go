@@ -35,7 +35,7 @@ type (
 	cmdShow   struct{}
 	cmdList   struct{ all, titles bool }
 	cmdInbox  struct{ all bool }
-	cmdDone   struct{ index int }
+	cmdDone   struct{ noteID string }
 	cmdReview struct{}
 	cmdStatus struct{ json bool }
 	cmdStats  struct {
@@ -76,7 +76,7 @@ const usage = `usage: ctx <command> [args]
   show                  print the current thread
   list [--all] [--titles] list threads newest first (--titles one per line)
   inbox [--all]         list inbox items (--all includes done)
-  done <n>              mark the n-th open inbox item done
+  done <id>             mark an inbox item done by its id (such as n98)
   review                print open inbox items
   status [--json]       print current status (elapsed / spent in JSON)
   stats [--days N] [--json] summarize event activity (default 7 days)
@@ -154,13 +154,13 @@ func parse(args []string) (command, error) {
 		return nil, fmt.Errorf("inbox: usage: ctx inbox [--all]")
 	case "done":
 		if len(args) != 2 {
-			return nil, fmt.Errorf("done: usage: ctx done <n>")
+			return nil, fmt.Errorf("done: usage: ctx done <id>")
 		}
-		n, err := strconv.Atoi(args[1])
-		if err != nil || n < 1 {
-			return nil, fmt.Errorf("done: invalid index %q", args[1])
+		id, err := parseNoteID(args[1])
+		if err != nil {
+			return nil, fmt.Errorf("done: %w", err)
 		}
-		return cmdDone{index: n}, nil
+		return cmdDone{noteID: id}, nil
 	case "review":
 		return cmdReview{}, nil
 	case "status":
@@ -178,6 +178,17 @@ func parse(args []string) (command, error) {
 	default:
 		return nil, fmt.Errorf("unknown command %q", args[0])
 	}
+}
+
+// parseNoteID accepts ids of the form n98. A bare number is rejected rather
+// than guessed at, because it used to mean a position in the open inbox.
+func parseNoteID(raw string) (string, error) {
+	digits, ok := strings.CutPrefix(raw, "n")
+	n, err := strconv.Atoi(digits)
+	if !ok || err != nil || n < 1 || strconv.Itoa(n) != digits {
+		return "", fmt.Errorf("invalid note id %q (want an id such as n98, see ctx inbox)", raw)
+	}
+	return raw, nil
 }
 
 func oneLine(args []string) (string, error) {
@@ -280,7 +291,7 @@ func execute(cmd command, opts Options) error {
 	case cmdInbox:
 		return runInbox(c.all, opts)
 	case cmdDone:
-		return runDone(c.index, opts)
+		return runDone(c.noteID, opts)
 	case cmdReview:
 		return runReview(opts)
 	case cmdStatus:
@@ -321,9 +332,10 @@ func record(opts Options, ev state.Event) (state.State, error) {
 	return state.RefreshSnapshot(opts.Dir)
 }
 
-// noteLine is the display form of a note: capture time plus text.
+// noteLine is the display form of a note: id, capture time, text. The id comes
+// first so scripts can cut it off the line and pass it to ctx done.
 func noteLine(note state.Note) string {
-	return note.Created.Local().Format("2006-01-02 15:04") + " " + note.Text
+	return note.ID + " " + note.Created.Local().Format("2006-01-02 15:04") + " " + note.Text
 }
 
 func addNote(text string, opts Options) error {
@@ -340,7 +352,7 @@ func addNote(text string, opts Options) error {
 	if _, err := record(opts, ev); err != nil {
 		return err
 	}
-	_, err = fmt.Fprintf(opts.Stdout, "noted: %s\n", text)
+	_, err = fmt.Fprintf(opts.Stdout, "noted: %s %s\n", ev.NoteID, text)
 	return err
 }
 
@@ -480,32 +492,31 @@ func runInbox(all bool, opts Options) error {
 		_, err = fmt.Fprintln(opts.Stdout, "inbox is empty")
 		return err
 	}
-	openIndex := 0
 	for _, note := range notes {
+		line := noteLine(note)
 		if note.Done {
-			if _, err := fmt.Fprintf(opts.Stdout, "[x] %s\n", noteLine(note)); err != nil {
-				return err
-			}
-			continue
+			line = "[x] " + line
 		}
-		openIndex++
-		if _, err := fmt.Fprintf(opts.Stdout, "%d. %s\n", openIndex, noteLine(note)); err != nil {
+		if _, err := fmt.Fprintln(opts.Stdout, line); err != nil {
 			return err
 		}
 	}
 	return nil
 }
 
-func runDone(index int, opts Options) error {
+func runDone(noteID string, opts Options) error {
 	cur, err := load(opts)
 	if err != nil {
 		return err
 	}
-	open := state.OpenNotes(cur.state)
-	if index < 1 || index > len(open) {
-		return fmt.Errorf("inbox item %d out of range (have %d)", index, len(open))
+	note, ok := state.FindNote(cur.state, noteID)
+	if !ok {
+		return fmt.Errorf("done: note %s not found", noteID)
 	}
-	note := open[index-1]
+	if note.Done {
+		_, err = fmt.Fprintf(opts.Stdout, "already done: %s\n", noteLine(note))
+		return err
+	}
 	ev := state.Event{Time: opts.Now, Type: state.EventNoteDone, NoteID: note.ID}
 	if _, err := record(opts, ev); err != nil {
 		return err
@@ -527,8 +538,8 @@ func runReview(opts Options) error {
 		_, err = fmt.Fprintln(opts.Stdout, "(empty)")
 		return err
 	}
-	for i, note := range notes {
-		if _, err := fmt.Fprintf(opts.Stdout, "%d. %s\n", i+1, noteLine(note)); err != nil {
+	for _, note := range notes {
+		if _, err := fmt.Fprintln(opts.Stdout, noteLine(note)); err != nil {
 			return err
 		}
 	}

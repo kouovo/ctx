@@ -58,13 +58,34 @@ ctx save <context...>     replace the current thread context
 ctx show                  print the current thread
 ctx list [--all] [--titles] list threads newest first (--titles one per line)
 ctx inbox [--all]         list inbox items (--all includes done)
-ctx done <n>              mark the n-th open inbox item done
+ctx done <id>             mark an inbox item done by its id (such as n98)
 ctx review                print open inbox items
 ctx status [--json]       print current status (elapsed / spent in JSON)
 ctx stats [--days N] [--json]
                           summarize event activity (default 7 days)
 ctx digest [--day|--week] [--date YYYY-MM-DD] [--sessions <file>] [--write]
                           summarize one day (default) or ISO week from events
+```
+
+## Note ids
+
+Every note gets an id (`n1`, `n2`, ...) that never changes and is never reused.
+`note`, `inbox`, `review`, `done` and the digests all print it, and `ctx done`
+takes it:
+
+```console
+$ ctx note check token bucket under load
+noted: n99 check token bucket under load
+$ ctx done n99
+done: n99 2026-12-23 10:15 check token bucket under load
+```
+
+To refer to a note from a commit message, a log or another document, write
+`ctx:n99`. The prefix keeps the reference greppable:
+
+```bash
+rg -w 'ctx:n99'                 # everything that refers to the note
+ctx inbox --all | grep -w n99   # the note itself, open or done
 ```
 
 ## Rofi scripts
@@ -98,7 +119,7 @@ single spaces.
   the selection. Selecting a thread switches to it; typing a new title selects
   it, creating the thread when missing. `Alt+Return` (`rofi -kb-custom-1`, exit
   code 10) finishes the selected thread instead of switching to it.
-- `ctx-notes` lists open inbox items as `YYYY-MM-DD HH:MM text`. Picking a
+- `ctx-notes` lists open inbox items as `<id> YYYY-MM-DD HH:MM text`. Picking a
   candidate marks that note done; typing any other line adds a new inbox note.
 - `ctx-finish` lists active threads and finishes the chosen one (custom input
   is disabled; prints `no threads` when there are none).

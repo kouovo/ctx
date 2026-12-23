@@ -38,7 +38,7 @@ func TestRunNoteThreadStatus(t *testing.T) {
 	opts, out, _ := testOptions(dir, "")
 
 	mustRun(t, opts, "note", "remember", "X")
-	if !strings.Contains(out.String(), "noted: remember X") {
+	if !strings.Contains(out.String(), "noted: n1 remember X") {
 		t.Fatalf("note output = %q", out.String())
 	}
 
@@ -89,12 +89,12 @@ func TestRunInboxAndDone(t *testing.T) {
 
 	out.Reset()
 	mustRun(t, opts, "inbox")
-	if !strings.Contains(out.String(), "1. ") || !strings.Contains(out.String(), "first") {
+	if !strings.Contains(out.String(), "n1 ") || !strings.Contains(out.String(), "first") {
 		t.Fatalf("inbox output = %q", out.String())
 	}
 
 	out.Reset()
-	mustRun(t, opts, "done", "1")
+	mustRun(t, opts, "done", "n1")
 	if !strings.Contains(out.String(), "done: ") || !strings.Contains(out.String(), "first") {
 		t.Fatalf("done output = %q", out.String())
 	}
@@ -106,6 +106,50 @@ func TestRunInboxAndDone(t *testing.T) {
 	}
 }
 
+func TestRunDoneKeepsIDsStable(t *testing.T) {
+	dir := t.TempDir()
+	opts, out, _ := testOptions(dir, "")
+	for _, text := range []string{"first", "second", "third"} {
+		mustRun(t, opts, "note", text)
+	}
+	mustRun(t, opts, "done", "n1")
+	mustRun(t, opts, "done", "n2")
+
+	out.Reset()
+	mustRun(t, opts, "inbox")
+	if out.String() != "n3 2026-12-19 14:32 third\n" {
+		t.Fatalf("inbox = %q", out.String())
+	}
+}
+
+func TestRunDoneTwiceRecordsOneEvent(t *testing.T) {
+	dir := t.TempDir()
+	opts, out, _ := testOptions(dir, "")
+	mustRun(t, opts, "note", "first")
+	mustRun(t, opts, "done", "n1")
+
+	out.Reset()
+	mustRun(t, opts, "done", "n1")
+	if !strings.Contains(out.String(), "already done: n1 ") {
+		t.Fatalf("second done output = %q", out.String())
+	}
+	events, err := state.LoadEvents(dir)
+	if err != nil {
+		t.Fatalf("LoadEvents: %v", err)
+	}
+	if len(events) != 2 {
+		t.Fatalf("events = %d, want 2", len(events))
+	}
+}
+
+func TestRunDoneRejectsUnknownID(t *testing.T) {
+	opts, _, _ := testOptions(t.TempDir(), "")
+	mustRun(t, opts, "note", "first")
+	if err := Run([]string{"done", "n9"}, opts); err == nil {
+		t.Fatal("done n9 should fail when the note does not exist")
+	}
+}
+
 func TestRunReviewListsInbox(t *testing.T) {
 	dir := t.TempDir()
 	opts, out, _ := testOptions(dir, "")
@@ -113,7 +157,7 @@ func TestRunReviewListsInbox(t *testing.T) {
 
 	out.Reset()
 	mustRun(t, opts, "review")
-	for _, want := range []string{"== inbox ==", "1. ", "open item"} {
+	for _, want := range []string{"== inbox ==", "n1 ", "open item"} {
 		if !strings.Contains(out.String(), want) {
 			t.Fatalf("review output missing %q: %q", want, out.String())
 		}
@@ -133,8 +177,12 @@ func TestParseRejectsBadInput(t *testing.T) {
 		{"note"},
 		{"start"},
 		{"save"},
+		{"done"},
 		{"done", "x"},
-		{"done", "0"},
+		{"done", "1"},
+		{"done", "n0"},
+		{"done", "n01"},
+		{"done", "n+1"},
 		{"finish"},
 		{"pause", "extra"},
 		{"status", "--nope"},
@@ -190,7 +238,7 @@ func TestRunDigestWriteAndIdempotent(t *testing.T) {
 		"# 2026-12-19\n",
 		"<!-- ctx-digest:start -->\n## digest\n",
 		"| write RFC | 1 | 2h00m |",
-		"- 14:32 capture one\n",
+		"- 14:32 n1 capture one\n",
 	} {
 		if !strings.Contains(string(data), want) {
 			t.Fatalf("daily note missing %q:\n%s", want, string(data))
@@ -394,17 +442,17 @@ func TestRunInboxAllShowsDoneItems(t *testing.T) {
 	opts, out, _ := testOptions(dir, "")
 	mustRun(t, opts, "note", "first")
 	mustRun(t, opts, "note", "second")
-	mustRun(t, opts, "done", "1")
+	mustRun(t, opts, "done", "n1")
 
 	out.Reset()
 	mustRun(t, opts, "inbox", "--all")
-	if !strings.Contains(out.String(), "[x] 2026-12-19 14:32 first") || !strings.Contains(out.String(), "1. 2026-12-19 14:32 second") {
+	if !strings.Contains(out.String(), "[x] n1 2026-12-19 14:32 first") || !strings.Contains(out.String(), "n2 2026-12-19 14:32 second") {
 		t.Fatalf("inbox --all = %q", out.String())
 	}
 
 	out.Reset()
 	mustRun(t, opts, "inbox")
-	if strings.Contains(out.String(), "first") || !strings.Contains(out.String(), "1. 2026-12-19 14:32 second") {
+	if strings.Contains(out.String(), "first") || !strings.Contains(out.String(), "n2 2026-12-19 14:32 second") {
 		t.Fatalf("inbox = %q", out.String())
 	}
 }
@@ -442,7 +490,7 @@ func TestCommandsAppendEvents(t *testing.T) {
 	mustRun(t, opts, "note", "first")
 	mustRun(t, opts, "start", "write RFC")
 	mustRun(t, opts, "save", "stuck on auth")
-	mustRun(t, opts, "done", "1")
+	mustRun(t, opts, "done", "n1")
 	mustRun(t, opts, "finish", "write RFC")
 
 	events, err := state.LoadEvents(dir)
@@ -482,7 +530,7 @@ func TestRunMigratesLegacyOnFirstUse(t *testing.T) {
 	opts, out, _ := testOptions(dir, "")
 
 	mustRun(t, opts, "inbox")
-	if !strings.Contains(out.String(), "1. 2026-12-19 14:30 first") {
+	if !strings.Contains(out.String(), "n1 2026-12-19 14:30 first") {
 		t.Fatalf("inbox after migration = %q", out.String())
 	}
 	out.Reset()

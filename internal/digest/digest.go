@@ -65,6 +65,7 @@ type ThreadStat struct {
 
 // DoneNote is a note completed in the window together with its text.
 type DoneNote struct {
+	ID     string
 	DoneAt time.Time
 	Text   string
 }
@@ -123,7 +124,7 @@ func Build(events []state.Event, window Window, sessionsMD string, now time.Time
 			}
 		case state.EventNoteDone:
 			if inWindow(ev.Time) {
-				report.NotesDone = append(report.NotesDone, DoneNote{DoneAt: ev.Time, Text: noteText[ev.NoteID]})
+				report.NotesDone = append(report.NotesDone, DoneNote{ID: ev.NoteID, DoneAt: ev.Time, Text: noteText[ev.NoteID]})
 			}
 		case state.EventThreadSelected:
 			if current != "" && current != ev.Title && inWindow(ev.Time) {
@@ -229,7 +230,7 @@ func renderNotesAdded(b *strings.Builder, r Report) {
 	}
 	b.WriteString("\n")
 	for _, note := range r.NotesAdded {
-		fmt.Fprintf(b, "- %s %s\n", stamp(r.Window, note.Created), note.Text)
+		fmt.Fprintf(b, "- %s %s %s\n", stamp(r.Window, note.Created), note.ID, note.Text)
 	}
 }
 
@@ -241,7 +242,7 @@ func renderNotesDone(b *strings.Builder, r Report) {
 	}
 	b.WriteString("\n")
 	for _, note := range r.NotesDone {
-		fmt.Fprintf(b, "- %s %s\n", stamp(r.Window, note.DoneAt), note.Text)
+		fmt.Fprintf(b, "- %s %s %s\n", stamp(r.Window, note.DoneAt), note.ID, note.Text)
 	}
 }
 

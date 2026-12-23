@@ -474,6 +474,15 @@ func OpenNotes(s State) []Note {
 	return open
 }
 
+// FindNote returns the note with the given id, open or done.
+func FindNote(s State, id string) (Note, bool) {
+	idx := slices.IndexFunc(s.Notes, func(n Note) bool { return n.ID == id })
+	if idx < 0 {
+		return Note{}, false
+	}
+	return s.Notes[idx], true
+}
+
 // NextNoteID returns the id for the next note_added event.
 func NextNoteID(s State) string {
 	return fmt.Sprintf("n%d", len(s.Notes)+1)

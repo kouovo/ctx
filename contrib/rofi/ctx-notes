@@ -10,7 +10,7 @@ fi
 if [ "$inbox" = "inbox is empty" ]; then
 	candidates=""
 else
-	candidates=$(printf '%s\n' "$inbox" | sed 's/^[0-9][0-9]*\. //')
+	candidates=$inbox
 fi
 
 if [ -n "$candidates" ]; then
@@ -29,17 +29,7 @@ fi
 selected=$(printf '%s' "$selected" | tr -s '[:space:]' ' ' | sed 's/^ *//; s/ *$//')
 [ -n "$selected" ] || exit 0
 
-if [ -n "$candidates" ]; then
-	index=$(printf '%s\n' "$inbox" | awk -v target="$selected" '{
-		line = $0
-		sub(/^[0-9][0-9]*\. /, "", line)
-		if (line == target) {
-			print NR
-			exit
-		}
-	}')
-	if [ -n "$index" ]; then
-		exec ctx done "$index"
-	fi
+if printf '%s\n' "$candidates" | grep -Fxq -- "$selected"; then
+	exec ctx done "${selected%% *}"
 fi
 exec ctx note "$selected"
