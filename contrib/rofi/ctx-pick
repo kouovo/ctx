@@ -17,27 +17,36 @@ if ctx status --json 2>/dev/null | grep -q '"state":"active"'; then
 	fi
 fi
 
-if [ -n "$candidates" ]; then
-	choice=$(printf '%s\n' "$candidates" | rofi -dmenu -no-fixed-num-lines -p 'ctx thread >' -kb-custom-1 Alt+Return)
-else
-	choice=$(rofi -dmenu -no-fixed-num-lines -p 'ctx thread >' -kb-custom-1 Alt+Return < /dev/null)
-fi
+# Output is "<row index>|<typed text>"; the index is -1 for custom input.
+# Shift+Return is kb-accept-alt by default, so it is unbound there first.
+result=$(printf '%s' "$candidates" | rofi -dmenu -no-fixed-num-lines -p 'ctx thread >' \
+	-mesg 'Return: switch  Shift+Return: create only  Alt+Return: finish' \
+	-format 'i|f' -kb-accept-alt '' \
+	-kb-custom-1 Alt+Return -kb-custom-2 Shift+Return)
 status=$?
-if [ "$status" -eq 1 ]; then
-	exit 0
-fi
-if [ "$status" -ne 0 ] && [ "$status" -ne 10 ]; then
-	exit "$status"
-fi
+case "$status" in
+0 | 10 | 11) ;;
+1) exit 0 ;;
+*) exit "$status" ;;
+esac
 
-title=$(printf '%s' "$choice" | tr -s '[:space:]' ' ' | sed 's/^ *//; s/ *$//')
+index=${result%%|*}
+typed=${result#*|}
+# Create always takes the typed text: the highlighted row is only a fuzzy match.
+if [ "$status" -eq 11 ] || [ "$index" -lt 0 ]; then
+	title=$typed
+else
+	title=$(printf '%s\n' "$candidates" | sed -n "$((index + 1))p")
+fi
+title=$(printf '%s' "$title" | tr -s '[:space:]' ' ' | sed 's/^ *//; s/ *$//')
 [ -n "$title" ] || exit 0
 
 if [ "$title" = "$pause_label" ]; then
 	exec ctx pause
 fi
 
-if [ "$status" -eq 10 ]; then
-	exec ctx finish "$title"
-fi
-exec ctx start "$title"
+case "$status" in
+10) exec ctx finish "$title" ;;
+11) exec ctx create "$title" ;;
+*) exec ctx start "$title" ;;
+esac

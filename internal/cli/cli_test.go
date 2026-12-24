@@ -711,3 +711,38 @@ func TestThreadNotesNeedCurrentThread(t *testing.T) {
 		}
 	}
 }
+
+func TestCreateKeepsCurrentThreadAndTimer(t *testing.T) {
+	opts, out, _ := testOptions(t.TempDir(), "")
+	run := func(args ...string) string {
+		t.Helper()
+		out.Reset()
+		mustRun(t, opts, args...)
+		return out.String()
+	}
+	run("start", "A")
+	opts.Now = testNow.Add(10 * time.Minute)
+	if got := run("create", "B"); got != "created: B\n" {
+		t.Fatalf("create = %q", got)
+	}
+	if got := run("create", "B"); got != "already exists: B\n" {
+		t.Fatalf("second create = %q", got)
+	}
+	run("finish", "B")
+	if got := run("create", "B"); got != "reopened: B\n" {
+		t.Fatalf("create after finish = %q", got)
+	}
+	if got := run("show"); !strings.HasPrefix(got, "A\n") || !strings.Contains(got, "current 10m00s") {
+		t.Fatalf("show = %q", got)
+	}
+	if got := run("list", "--titles"); got != "B\nA\n" {
+		t.Fatalf("titles = %q", got)
+	}
+	if got := run("stats"); !strings.Contains(got, "context switches: 0") {
+		t.Fatalf("stats = %q", got)
+	}
+	events, err := state.LoadEvents(opts.Dir)
+	if err != nil || len(events) != 4 {
+		t.Fatalf("events = %d, %v; want 4 (repeated create records nothing)", len(events), err)
+	}
+}

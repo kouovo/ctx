@@ -27,6 +27,7 @@ import (
 const (
 	EventNoteAdded      = "note_added"
 	EventNoteDone       = "note_done"
+	EventThreadCreated  = "thread_created"
 	EventThreadSelected = "thread_selected"
 	EventContextSaved   = "context_saved"
 	EventThreadPaused   = "thread_paused"
@@ -182,7 +183,7 @@ func validateEvent(ev Event) error {
 		if ev.NoteID == "" {
 			return fmt.Errorf("%s needs id", ev.Type)
 		}
-	case EventThreadSelected, EventContextSaved, EventThreadFinished:
+	case EventThreadCreated, EventThreadSelected, EventContextSaved, EventThreadFinished:
 		if ev.Title == "" {
 			return fmt.Errorf("%s needs title", ev.Type)
 		}
@@ -222,18 +223,14 @@ func Apply(s State, ev Event) (State, error) {
 			next.Notes[idx].Done = true
 			next.Notes[idx].DoneAt = ev.Time
 		}
+	case EventThreadCreated:
+		ensureActive(&next, ev.Title, ev.Time)
 	case EventThreadSelected:
 		if next.Current != ev.Title {
 			closeSegment(&next, ev.Time)
 			next.ActiveSince = ev.Time
 		}
-		thread, ok := next.Threads[ev.Title]
-		if !ok {
-			next.Threads[ev.Title] = Thread{Updated: ev.Time}
-		} else if !thread.Finished.IsZero() {
-			thread.Finished = time.Time{}
-			next.Threads[ev.Title] = thread
-		}
+		ensureActive(&next, ev.Title, ev.Time)
 		next.Current = ev.Title
 	case EventContextSaved:
 		thread, ok := next.Threads[ev.Title]
@@ -268,6 +265,18 @@ func Apply(s State, ev Event) (State, error) {
 		}
 	}
 	return next, nil
+}
+
+// ensureActive creates the thread title when missing and reopens it when
+// finished. It leaves the selection and an already active thread alone.
+func ensureActive(s *State, title string, at time.Time) {
+	thread, ok := s.Threads[title]
+	if !ok {
+		s.Threads[title] = Thread{Updated: at}
+		return
+	}
+	thread.Finished = time.Time{}
+	s.Threads[title] = thread
 }
 
 // Project replays the whole log into the current state.

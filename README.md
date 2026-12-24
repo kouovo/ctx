@@ -55,6 +55,7 @@ ctx note [--thread] <text...>
                           private notes of the current thread
 ctx finish <title...>     end a thread
 ctx pause                 clear the current thread without finishing it
+ctx create <title...>     create a thread without selecting it
 ctx start <title...>      select a thread, creating it when missing
 ctx switch <title...>     alias for start
 ctx save <context...>     replace the current thread context
@@ -135,6 +136,8 @@ single spaces.
   the selection. Selecting a thread switches to it; typing a new title selects
   it, creating the thread when missing. `Alt+Return` (`rofi -kb-custom-1`, exit
   code 10) finishes the selected thread instead of switching to it.
+  `Shift+Return` creates a thread from the typed text and stays on the current
+  one; it ignores the highlighted row.
 - `ctx-notes` lists open notes as `<id> YYYY-MM-DD HH:MM text`. It opens on the
   private notes of the current thread, or on the inbox when no thread is
   current; `Tab` switches between the two and keeps the typed text. Picking a
@@ -173,6 +176,7 @@ Each line is `{"time": ..., "type": ..., ...}`:
 
 ```json
 {"time":"2026-12-19T14:32:00+08:00","type":"thread_selected","title":"write RFC"}
+{"time":"2026-12-19T14:32:00+08:00","type":"thread_created","title":"fix login"}
 {"time":"2026-12-19T14:32:00+08:00","type":"context_saved","title":"write RFC","context":"stuck on auth"}
 {"time":"2026-12-19T14:32:00+08:00","type":"note_added","id":"n1","text":"add cli"}
 {"time":"2026-12-19T14:32:30+08:00","type":"note_added","id":"n2","text":"ask about token expiry","thread":"write RFC"}
@@ -185,6 +189,9 @@ Each line is `{"time": ..., "type": ..., ...}`:
 
 Projection rules (`internal/state`):
 
+- `thread_created` creates the thread when missing or reopens it when finished,
+  without touching the selection or the running timer (`ctx create` on an active
+  thread records nothing).
 - `thread_selected` creates the thread when missing, reopens it when finished,
   and selects it; `context_saved` replaces context and bumps `updated`;
   `thread_paused` closes the current timing segment and clears the selection

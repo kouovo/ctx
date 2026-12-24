@@ -43,6 +43,7 @@ type (
 	}
 	cmdFinish struct{ title string }
 	cmdPause  struct{}
+	cmdCreate struct{ title string }
 	cmdSelect struct{ title string }
 	cmdSave   struct{ context string }
 	cmdShow   struct{}
@@ -70,6 +71,7 @@ func (cmdHelp) isCommand()   {}
 func (cmdNote) isCommand()   {}
 func (cmdFinish) isCommand() {}
 func (cmdPause) isCommand()  {}
+func (cmdCreate) isCommand() {}
 func (cmdSelect) isCommand() {}
 func (cmdSave) isCommand()   {}
 func (cmdShow) isCommand()   {}
@@ -88,6 +90,7 @@ const usage = `usage: ctx <command> [args]
                         private notes of the current thread
   finish <title...>     end a thread
   pause                 clear the current thread without finishing it
+  create <title...>     create a thread without selecting it
   start <title...>      select a thread, creating it when missing
   switch <title...>     alias for start
   save <context...>     replace the current thread context
@@ -139,6 +142,12 @@ func parse(args []string) (command, error) {
 			return nil, fmt.Errorf("finish: %w", err)
 		}
 		return cmdFinish{title: title}, nil
+	case "create":
+		title, err := oneLine(args[1:])
+		if err != nil {
+			return nil, fmt.Errorf("create: %w", err)
+		}
+		return cmdCreate{title: title}, nil
 	case "start", "switch":
 		title, err := oneLine(args[1:])
 		if err != nil {
@@ -312,6 +321,8 @@ func execute(cmd command, opts Options) error {
 		return withLock(opts, func() error { return runFinish(c.title, opts) })
 	case cmdPause:
 		return withLock(opts, func() error { return runPause(opts) })
+	case cmdCreate:
+		return withLock(opts, func() error { return runCreate(c.title, opts) })
 	case cmdSelect:
 		return withLock(opts, func() error { return runSelect(c.title, opts) })
 	case cmdSave:
@@ -419,6 +430,30 @@ func selectThread(title string, cur loaded, opts Options) error {
 		return err
 	}
 	return printThread(opts.Stdout, next, title, opts.Now)
+}
+
+// runCreate makes title an active thread and leaves the current thread and its
+// timer running. An already active title is a no-op that records no event.
+func runCreate(title string, opts Options) error {
+	cur, err := load(opts)
+	if err != nil {
+		return err
+	}
+	thread, exists := cur.state.Threads[title]
+	if exists && thread.Finished.IsZero() {
+		_, err = fmt.Fprintf(opts.Stdout, "already exists: %s\n", title)
+		return err
+	}
+	ev := state.Event{Time: opts.Now, Type: state.EventThreadCreated, Title: title}
+	if _, err := record(opts, ev); err != nil {
+		return err
+	}
+	verb := "created"
+	if exists {
+		verb = "reopened"
+	}
+	_, err = fmt.Fprintf(opts.Stdout, "%s: %s\n", verb, title)
+	return err
 }
 
 func runSelect(title string, opts Options) error {
