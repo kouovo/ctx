@@ -1,15 +1,26 @@
 #!/bin/sh
 set -u
 
-text=$(rofi -dmenu -no-fixed-num-lines -p 'ctx note >')
-status=$?
-if [ "$status" -eq 1 ]; then
-	exit 0
-fi
-if [ "$status" -ne 0 ]; then
-	exit "$status"
-fi
+# Runs ctx and keeps the first line it prints, success or error, as markup-safe
+# text for the next prompt: rofi stays open, so that is where the user looks.
+run_ctx() {
+	message=$(ctx "$@" 2>&1 | head -n 1 | sed 's/&/\&amp;/g; s/</\&lt;/g; s/>/\&gt;/g')
+}
 
-text=$(printf '%s' "$text" | tr -s '[:space:]' ' ' | sed 's/^ *//; s/ *$//')
-[ -n "$text" ] || exit 0
-exec ctx note "$text"
+message=""
+# Reopen after every note; Escape or an empty line closes.
+while :; do
+	text=$(rofi -dmenu -no-fixed-num-lines -p 'ctx note >' \
+		${message:+-mesg "$message"})
+	status=$?
+	if [ "$status" -eq 1 ]; then
+		exit 0
+	fi
+	if [ "$status" -ne 0 ]; then
+		exit "$status"
+	fi
+
+	text=$(printf '%s' "$text" | tr -s '[:space:]' ' ' | sed 's/^ *//; s/ *$//')
+	[ -n "$text" ] || exit 0
+	run_ctx note "$text"
+done

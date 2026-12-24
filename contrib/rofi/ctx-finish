@@ -1,25 +1,36 @@
 #!/bin/sh
 set -u
 
-titles=$(ctx list --titles)
-status=$?
-if [ "$status" -ne 0 ]; then
-	exit "$status"
-fi
-if [ -z "$titles" ]; then
-	echo "no threads"
-	exit 0
-fi
+# Runs ctx and keeps the first line it prints, success or error, as markup-safe
+# text for the next prompt: rofi stays open, so that is where the user looks.
+run_ctx() {
+	message=$(ctx "$@" 2>&1 | head -n 1 | sed 's/&/\&amp;/g; s/</\&lt;/g; s/>/\&gt;/g')
+}
 
-choice=$(printf '%s\n' "$titles" | rofi -dmenu -no-fixed-num-lines -p 'ctx finish >' -no-custom)
-status=$?
-if [ "$status" -eq 1 ]; then
-	exit 0
-fi
-if [ "$status" -ne 0 ]; then
-	exit "$status"
-fi
+message=""
+# Reopen after every finished thread; Escape closes.
+while :; do
+	titles=$(ctx list --titles)
+	status=$?
+	if [ "$status" -ne 0 ]; then
+		exit "$status"
+	fi
+	if [ -z "$titles" ]; then
+		echo "no threads"
+		exit 0
+	fi
 
-title=$(printf '%s' "$choice" | tr -s '[:space:]' ' ' | sed 's/^ *//; s/ *$//')
-[ -n "$title" ] || exit 0
-exec ctx finish "$title"
+	choice=$(printf '%s\n' "$titles" | rofi -dmenu -no-fixed-num-lines -p 'ctx finish >' -no-custom \
+		${message:+-mesg "$message"})
+	status=$?
+	if [ "$status" -eq 1 ]; then
+		exit 0
+	fi
+	if [ "$status" -ne 0 ]; then
+		exit "$status"
+	fi
+
+	title=$(printf '%s' "$choice" | tr -s '[:space:]' ' ' | sed 's/^ *//; s/ *$//')
+	[ -n "$title" ] || exit 0
+	run_ctx finish "$title"
+done

@@ -1,6 +1,12 @@
 #!/bin/sh
 set -u
 
+# Runs ctx and keeps the first line it prints, success or error, as markup-safe
+# text for the next prompt: rofi stays open, so that is where the user looks.
+run_ctx() {
+	last_result=$(ctx "$@" 2>&1 | head -n 1 | sed 's/&/\&amp;/g; s/</\&lt;/g; s/>/\&gt;/g')
+}
+
 # Two views of the open notes: "thread" (private notes of the current thread)
 # and "public" (the inbox). Tab switches between them and keeps the typed text.
 thread=""
@@ -11,7 +17,10 @@ fi
 scope=public
 [ -z "$thread" ] || scope=thread
 filter=""
+selected=0
+last_result=""
 
+# Reopen after every action; Escape or an empty line closes.
 while :; do
 	if [ "$scope" = thread ]; then
 		inbox=$(ctx inbox --thread)
@@ -35,37 +44,46 @@ while :; do
 		message="[public]    (no current thread)"
 	fi
 	message=$(printf '%s' "$message" | sed 's/&/\&amp;/g; s/</\&lt;/g; s/>/\&gt;/g')
+	[ -z "$last_result" ] || message=$(printf '%s\n%s' "$message" "$last_result")
 
 	# Output is "<row index>|<typed text>"; the index is -1 for custom input.
 	# Tab is bound to row navigation by default, so it is unbound there first.
 	result=$(printf '%s' "$inbox" | rofi -dmenu -no-fixed-num-lines -p "$prompt" \
-		-mesg "$message" -filter "$filter" -format 'i|f' \
+		-mesg "$message" -filter "$filter" -selected-row "$selected" -format 'i|f' \
 		-kb-element-next '' -kb-custom-1 Tab)
 	status=$?
 	case "$status" in
-	0) break ;;
+	0) ;;
 	1) exit 0 ;;
 	10)
 		filter=${result#*|}
+		selected=0
+		last_result=""
 		if [ "$scope" = thread ]; then
 			scope=public
 		elif [ -n "$thread" ]; then
 			scope=thread
 		fi
+		continue
 		;;
 	*) exit "$status" ;;
 	esac
+
+	filter=""
+	index=${result%%|*}
+	if [ "$index" -ge 0 ]; then
+		line=$(printf '%s\n' "$inbox" | sed -n "$((index + 1))p")
+		run_ctx done "${line%% *}"
+		# Stay near the row that just went away.
+		selected=$index
+		continue
+	fi
+
+	text=$(printf '%s' "${result#*|}" | tr -s '[:space:]' ' ' | sed 's/^ *//; s/ *$//')
+	[ -n "$text" ] || exit 0
+	if [ "$scope" = thread ]; then
+		run_ctx note --thread "$text"
+	else
+		run_ctx note "$text"
+	fi
 done
-
-index=${result%%|*}
-if [ "$index" -ge 0 ]; then
-	line=$(printf '%s\n' "$inbox" | sed -n "$((index + 1))p")
-	exec ctx done "${line%% *}"
-fi
-
-text=$(printf '%s' "${result#*|}" | tr -s '[:space:]' ' ' | sed 's/^ *//; s/ *$//')
-[ -n "$text" ] || exit 0
-if [ "$scope" = thread ]; then
-	exec ctx note --thread "$text"
-fi
-exec ctx note "$text"

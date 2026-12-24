@@ -129,6 +129,10 @@ Make sure `~/.local/bin` is on your `PATH`. Cancelling the picker or submitting
 an empty line is a no-op; input is trimmed and inner whitespace is collapsed to
 single spaces.
 
+The scripts stay open: after each action the prompt comes back with the first
+line `ctx` printed (result or error). Press `Escape` or submit an empty line to
+close.
+
 - `ctx-capture` prompts with `ctx note >` and appends the entered line to the
   inbox.
 - `ctx-pick` lists active threads (`ctx list --titles`), plus a trailing

@@ -1,22 +1,7 @@
 #!/bin/sh
 set -u
 
-titles=$(ctx list --titles)
-status=$?
-if [ "$status" -ne 0 ]; then
-	exit "$status"
-fi
-
 pause_label="-- pause --"
-candidates=$titles
-if ctx status --json 2>/dev/null | grep -q '"state":"active"'; then
-	if [ -n "$candidates" ]; then
-		candidates=$(printf '%s\n%s\n' "$candidates" "$pause_label")
-	else
-		candidates=$pause_label
-	fi
-fi
-
 create_label="-- create --"
 
 # The create row comes last and is "permanent": rofi keeps it visible whatever
@@ -26,39 +11,66 @@ print_rows() {
 	printf '%s\0permanent\037true\n' "$create_label"
 }
 
-create_index=0
-[ -z "$candidates" ] || create_index=$(printf '%s\n' "$candidates" | wc -l)
+# Runs ctx and keeps the first line it prints, success or error, as markup-safe
+# text for the next prompt: rofi stays open, so that is where the user looks.
+run_ctx() {
+	message=$(ctx "$@" 2>&1 | head -n 1 | sed 's/&/\&amp;/g; s/</\&lt;/g; s/>/\&gt;/g')
+}
 
-# Output is "<row index>|<typed text>"; the index is -1 for custom input.
-result=$(print_rows | rofi -dmenu -no-fixed-num-lines -p 'ctx thread >' \
-	-format 'i|f' -kb-custom-1 Alt+Return)
-status=$?
-case "$status" in
-0 | 10) ;;
-1) exit 0 ;;
-*) exit "$status" ;;
-esac
+message=""
+# Reopen after every action; Escape or an empty line closes.
+while :; do
+	titles=$(ctx list --titles)
+	status=$?
+	if [ "$status" -ne 0 ]; then
+		exit "$status"
+	fi
 
-index=${result%%|*}
-typed=${result#*|}
-if [ "$index" -eq "$create_index" ]; then
-	# Finishing the create row makes no sense, so Alt+Return is a no-op there.
-	[ "$status" -eq 0 ] || exit 0
-	action=create
-	title=$typed
-elif [ "$index" -lt 0 ]; then
-	action=start
-	title=$typed
-else
-	action=start
-	title=$(printf '%s\n' "$candidates" | sed -n "$((index + 1))p")
-fi
-[ "$status" -ne 10 ] || action=finish
-title=$(printf '%s' "$title" | tr -s '[:space:]' ' ' | sed 's/^ *//; s/ *$//')
-[ -n "$title" ] || exit 0
+	candidates=$titles
+	if ctx status --json 2>/dev/null | grep -q '"state":"active"'; then
+		if [ -n "$candidates" ]; then
+			candidates=$(printf '%s\n%s\n' "$candidates" "$pause_label")
+		else
+			candidates=$pause_label
+		fi
+	fi
 
-if [ "$action" != create ] && [ "$title" = "$pause_label" ]; then
-	exec ctx pause
-fi
+	create_index=0
+	[ -z "$candidates" ] || create_index=$(printf '%s\n' "$candidates" | wc -l)
 
-exec ctx "$action" "$title"
+	# Output is "<row index>|<typed text>"; the index is -1 for custom input.
+	result=$(print_rows | rofi -dmenu -no-fixed-num-lines -p 'ctx thread >' \
+		-format 'i|f' -kb-custom-1 Alt+Return \
+		${message:+-mesg "$message"})
+	status=$?
+	case "$status" in
+	0 | 10) ;;
+	1) exit 0 ;;
+	*) exit "$status" ;;
+	esac
+
+	index=${result%%|*}
+	typed=${result#*|}
+	if [ "$index" -eq "$create_index" ]; then
+		# Finishing the create row makes no sense, so Alt+Return is a no-op there.
+		[ "$status" -eq 0 ] || continue
+		action=create
+		title=$typed
+	elif [ "$index" -lt 0 ]; then
+		action=start
+		title=$typed
+	else
+		action=start
+		title=$(printf '%s\n' "$candidates" | sed -n "$((index + 1))p")
+	fi
+	[ "$status" -ne 10 ] || action=finish
+	title=$(printf '%s' "$title" | tr -s '[:space:]' ' ' | sed 's/^ *//; s/ *$//')
+	[ -n "$title" ] || exit 0
+
+	if [ "$action" != create ] && [ "$title" = "$pause_label" ]; then
+		run_ctx pause
+		continue
+	fi
+
+	run_ctx "$action" "$title"
+done
