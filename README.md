@@ -50,7 +50,9 @@ export CTX_DIR="$HOME/notes/ctx"
 ## Commands
 
 ```text
-ctx note <text...>        append a line to the inbox
+ctx note [--thread] <text...>
+                          append a line to the inbox, or with --thread to the
+                          private notes of the current thread
 ctx finish <title...>     end a thread
 ctx pause                 clear the current thread without finishing it
 ctx start <title...>      select a thread, creating it when missing
@@ -58,15 +60,28 @@ ctx switch <title...>     alias for start
 ctx save <context...>     replace the current thread context
 ctx show                  print the current thread
 ctx list [--all] [--titles] list threads newest first (--titles one per line)
-ctx inbox [--all]         list inbox items (--all includes done)
-ctx done <id>             mark an inbox item done by its id (such as n98)
-ctx review                print open inbox items
+ctx inbox [--thread] [--all]
+                          list inbox items, or with --thread the private notes
+                          of the current thread (--all includes done)
+ctx done <id>             mark a note done by its id (such as n98)
+ctx review                print open inbox items and private notes per thread
 ctx status [--json]       print current status (elapsed / spent in JSON)
 ctx stats [--days N] [--json]
                           summarize event activity (default 7 days)
 ctx digest [--day|--week] [--date YYYY-MM-DD] [--sessions <file>] [--write]
                           summarize one day (default) or ISO week from events
 ```
+
+## Public and thread notes
+
+`ctx note` writes a public note: it lands in the inbox and is visible whatever
+thread is current. `ctx note --thread` writes a private note owned by the
+current thread, and `ctx inbox --thread` lists only those. Both fail when no
+thread is current. "Private" is about scope, not secrecy: `ctx review` and the
+digests still show private notes together with their thread title.
+
+Finishing a thread keeps its open private notes. They stay in `ctx review`, and
+`ctx done <id>` works on them from any thread.
 
 ## Note ids
 
@@ -120,8 +135,11 @@ single spaces.
   the selection. Selecting a thread switches to it; typing a new title selects
   it, creating the thread when missing. `Alt+Return` (`rofi -kb-custom-1`, exit
   code 10) finishes the selected thread instead of switching to it.
-- `ctx-notes` lists open inbox items as `<id> YYYY-MM-DD HH:MM text`. Picking a
-  candidate marks that note done; typing any other line adds a new inbox note.
+- `ctx-notes` lists open notes as `<id> YYYY-MM-DD HH:MM text`. It opens on the
+  private notes of the current thread, or on the inbox when no thread is
+  current; `Tab` switches between the two and keeps the typed text. Picking a
+  candidate marks that note done; typing any other line adds a new note to the
+  view on screen.
 - `ctx-finish` lists active threads and finishes the chosen one (custom input
   is disabled; prints `no threads` when there are none).
 
@@ -157,6 +175,7 @@ Each line is `{"time": ..., "type": ..., ...}`:
 {"time":"2026-12-19T14:32:00+08:00","type":"thread_selected","title":"write RFC"}
 {"time":"2026-12-19T14:32:00+08:00","type":"context_saved","title":"write RFC","context":"stuck on auth"}
 {"time":"2026-12-19T14:32:00+08:00","type":"note_added","id":"n1","text":"add cli"}
+{"time":"2026-12-19T14:32:30+08:00","type":"note_added","id":"n2","text":"ask about token expiry","thread":"write RFC"}
 {"time":"2026-12-19T14:33:00+08:00","type":"note_done","id":"n1"}
 {"time":"2026-12-19T14:33:30+08:00","type":"thread_paused"}
 {"time":"2026-12-19T14:34:00+08:00","type":"thread_finished","title":"write RFC"}
@@ -174,8 +193,10 @@ Projection rules (`internal/state`):
   the current `elapsed`); `thread_finished` stamps `finished` and clears the
   selection when the thread was current. `list` shows active threads,
   `list --all` adds finished.
-- `note_added` appends a note; `note_done` marks it done (idempotent).
-  `inbox` shows open notes, `inbox --all` includes done.
+- `note_added` appends a note, private to `thread` when that field is set and
+  public otherwise; `note_done` marks it done (idempotent).
+  `inbox` shows open public notes, `inbox --thread` the open private notes of
+  the current thread, and `--all` includes done ones.
 - `digest_recorded` records that a digest was written for one window: `period`
   is `day` or `week`, `key` is `YYYY-MM-DD` or `YYYY-Www`. Repeating a write
   for the same window does not add a second record.
@@ -206,7 +227,9 @@ Projection rules (`internal/state`):
 ## Optional desktop integration
 
 `ctx status --json` emits a compact JSON object for a status bar or panel,
-including `elapsed` and `spent` as `HH:MM` strings when a thread is current. The
+including `elapsed` and `spent` as `HH:MM` strings when a thread is current.
+`inbox` counts open public notes and `threadNotes` the open private notes of the
+current thread. The
 rofi scripts can be bound to hotkeys in any window manager or hotkey daemon;
 for example in sway:
 

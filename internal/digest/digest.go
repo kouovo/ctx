@@ -66,6 +66,7 @@ type ThreadStat struct {
 // DoneNote is a note completed in the window together with its text.
 type DoneNote struct {
 	ID     string
+	Thread string
 	DoneAt time.Time
 	Text   string
 }
@@ -85,7 +86,7 @@ type Report struct {
 // segment; the segment is clamped to window.End.
 func Build(events []state.Event, window Window, sessionsMD string, now time.Time) (Report, error) {
 	report := Report{Window: window, SessionsMD: strings.TrimSpace(sessionsMD)}
-	noteText := map[string]string{}
+	added := map[string]state.Event{}
 	spent := map[string]time.Duration{}
 	selections := map[string]int{}
 	inWindow := func(t time.Time) bool {
@@ -118,13 +119,18 @@ func Build(events []state.Event, window Window, sessionsMD string, now time.Time
 	for _, ev := range events {
 		switch ev.Type {
 		case state.EventNoteAdded:
-			noteText[ev.NoteID] = ev.Text
+			added[ev.NoteID] = ev
 			if inWindow(ev.Time) {
-				report.NotesAdded = append(report.NotesAdded, state.Note{ID: ev.NoteID, Text: ev.Text, Created: ev.Time})
+				report.NotesAdded = append(report.NotesAdded, state.Note{ID: ev.NoteID, Thread: ev.Thread, Text: ev.Text, Created: ev.Time})
 			}
 		case state.EventNoteDone:
 			if inWindow(ev.Time) {
-				report.NotesDone = append(report.NotesDone, DoneNote{ID: ev.NoteID, DoneAt: ev.Time, Text: noteText[ev.NoteID]})
+				report.NotesDone = append(report.NotesDone, DoneNote{
+					ID:     ev.NoteID,
+					Thread: added[ev.NoteID].Thread,
+					DoneAt: ev.Time,
+					Text:   added[ev.NoteID].Text,
+				})
 			}
 		case state.EventThreadSelected:
 			if current != "" && current != ev.Title && inWindow(ev.Time) {
@@ -155,7 +161,7 @@ func Build(events []state.Event, window Window, sessionsMD string, now time.Time
 	return report, nil
 }
 
-// openInboxAt counts the notes still open right after the events before end.
+// openInboxAt counts the public notes still open right after the events before end.
 func openInboxAt(events []state.Event, end time.Time) (int, error) {
 	upto := make([]state.Event, 0, len(events))
 	for _, ev := range events {
@@ -167,7 +173,7 @@ func openInboxAt(events []state.Event, end time.Time) (int, error) {
 	if err != nil {
 		return 0, fmt.Errorf("project events before %s: %w", end.Format("2006-01-02"), err)
 	}
-	return len(state.OpenNotes(s)), nil
+	return len(state.OpenNotes(state.PublicNotes(s))), nil
 }
 
 func collectThreads(selections map[string]int, spent map[string]time.Duration) []ThreadStat {
@@ -199,7 +205,7 @@ func Render(r Report) string {
 	days := float64(r.Window.Days())
 	fmt.Fprintf(&b, "- switches: %d (avg %.1f/day)\n", r.Switches, float64(r.Switches)/days)
 	fmt.Fprintf(&b, "- threads: %d\n", len(r.Threads))
-	fmt.Fprintf(&b, "- captures: %d added, %d done, %d open at end\n", len(r.NotesAdded), len(r.NotesDone), r.OpenInbox)
+	fmt.Fprintf(&b, "- captures: %d added, %d done, %d inbox open at end\n", len(r.NotesAdded), len(r.NotesDone), r.OpenInbox)
 	renderThreads(&b, r)
 	renderNotesAdded(&b, r)
 	renderNotesDone(&b, r)
@@ -230,7 +236,7 @@ func renderNotesAdded(b *strings.Builder, r Report) {
 	}
 	b.WriteString("\n")
 	for _, note := range r.NotesAdded {
-		fmt.Fprintf(b, "- %s %s %s\n", stamp(r.Window, note.Created), note.ID, note.Text)
+		fmt.Fprintf(b, "- %s %s %s\n", stamp(r.Window, note.Created), note.ID, threadLabel(note.Thread)+note.Text)
 	}
 }
 
@@ -242,8 +248,16 @@ func renderNotesDone(b *strings.Builder, r Report) {
 	}
 	b.WriteString("\n")
 	for _, note := range r.NotesDone {
-		fmt.Fprintf(b, "- %s %s %s\n", stamp(r.Window, note.DoneAt), note.ID, note.Text)
+		fmt.Fprintf(b, "- %s %s %s\n", stamp(r.Window, note.DoneAt), note.ID, threadLabel(note.Thread)+note.Text)
 	}
+}
+
+// threadLabel prefixes a private note with its thread; public notes have none.
+func threadLabel(thread string) string {
+	if thread == "" {
+		return ""
+	}
+	return "(" + thread + ") "
 }
 
 func stamp(window Window, t time.Time) string {

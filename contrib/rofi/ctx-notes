@@ -1,35 +1,71 @@
 #!/bin/sh
 set -u
 
-inbox=$(ctx inbox)
-status=$?
-if [ "$status" -ne 0 ]; then
-	exit "$status"
+# Two views of the open notes: "thread" (private notes of the current thread)
+# and "public" (the inbox). Tab switches between them and keeps the typed text.
+thread=""
+if ctx status --json 2>/dev/null | grep -q '"state":"active"'; then
+	thread=$(ctx show | head -n 1)
 fi
 
-if [ "$inbox" = "inbox is empty" ]; then
-	candidates=""
-else
-	candidates=$inbox
+scope=public
+[ -z "$thread" ] || scope=thread
+filter=""
+
+while :; do
+	if [ "$scope" = thread ]; then
+		inbox=$(ctx inbox --thread)
+	else
+		inbox=$(ctx inbox)
+	fi
+	status=$?
+	if [ "$status" -ne 0 ]; then
+		exit "$status"
+	fi
+	[ "$inbox" != "inbox is empty" ] || inbox=""
+
+	if [ "$scope" = thread ]; then
+		prompt="ctx thread note >"
+		message="[thread: $thread]  public    (Tab: switch)"
+	elif [ -n "$thread" ]; then
+		prompt="ctx public note >"
+		message="thread: $thread  [public]    (Tab: switch)"
+	else
+		prompt="ctx public note >"
+		message="[public]    (no current thread)"
+	fi
+	message=$(printf '%s' "$message" | sed 's/&/\&amp;/g; s/</\&lt;/g; s/>/\&gt;/g')
+
+	# Output is "<row index>|<typed text>"; the index is -1 for custom input.
+	# Tab is bound to row navigation by default, so it is unbound there first.
+	result=$(printf '%s' "$inbox" | rofi -dmenu -no-fixed-num-lines -p "$prompt" \
+		-mesg "$message" -filter "$filter" -format 'i|f' \
+		-kb-element-next '' -kb-custom-1 Tab)
+	status=$?
+	case "$status" in
+	0) break ;;
+	1) exit 0 ;;
+	10)
+		filter=${result#*|}
+		if [ "$scope" = thread ]; then
+			scope=public
+		elif [ -n "$thread" ]; then
+			scope=thread
+		fi
+		;;
+	*) exit "$status" ;;
+	esac
+done
+
+index=${result%%|*}
+if [ "$index" -ge 0 ]; then
+	line=$(printf '%s\n' "$inbox" | sed -n "$((index + 1))p")
+	exec ctx done "${line%% *}"
 fi
 
-if [ -n "$candidates" ]; then
-	selected=$(printf '%s\n' "$candidates" | rofi -dmenu -no-fixed-num-lines -p 'ctx note >')
-else
-	selected=$(rofi -dmenu -no-fixed-num-lines -p 'ctx note >' < /dev/null)
+text=$(printf '%s' "${result#*|}" | tr -s '[:space:]' ' ' | sed 's/^ *//; s/ *$//')
+[ -n "$text" ] || exit 0
+if [ "$scope" = thread ]; then
+	exec ctx note --thread "$text"
 fi
-status=$?
-if [ "$status" -eq 1 ]; then
-	exit 0
-fi
-if [ "$status" -ne 0 ]; then
-	exit "$status"
-fi
-
-selected=$(printf '%s' "$selected" | tr -s '[:space:]' ' ' | sed 's/^ *//; s/ *$//')
-[ -n "$selected" ] || exit 0
-
-if printf '%s\n' "$candidates" | grep -Fxq -- "$selected"; then
-	exec ctx done "${selected%% *}"
-fi
-exec ctx note "$selected"
+exec ctx note "$text"

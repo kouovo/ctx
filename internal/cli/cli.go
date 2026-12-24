@@ -26,16 +26,31 @@ type Options struct {
 
 type command interface{ isCommand() }
 
+// noteScope says which notes a command works on: the public inbox (the zero
+// value) or the private notes of the current thread.
+type noteScope int
+
+const (
+	scopePublic noteScope = iota
+	scopeThread
+)
+
 type (
-	cmdHelp   struct{}
-	cmdNote   struct{ text string }
+	cmdHelp struct{}
+	cmdNote struct {
+		text  string
+		scope noteScope
+	}
 	cmdFinish struct{ title string }
 	cmdPause  struct{}
 	cmdSelect struct{ title string }
 	cmdSave   struct{ context string }
 	cmdShow   struct{}
 	cmdList   struct{ all, titles bool }
-	cmdInbox  struct{ all bool }
+	cmdInbox  struct {
+		all   bool
+		scope noteScope
+	}
 	cmdDone   struct{ noteID string }
 	cmdReview struct{}
 	cmdStatus struct{ json bool }
@@ -68,7 +83,9 @@ func (cmdDigest) isCommand() {}
 
 const usage = `usage: ctx <command> [args]
 
-  note <text...>        append a line to the inbox
+  note [--thread] <text...>
+                        append a line to the inbox, or with --thread to the
+                        private notes of the current thread
   finish <title...>     end a thread
   pause                 clear the current thread without finishing it
   start <title...>      select a thread, creating it when missing
@@ -76,9 +93,11 @@ const usage = `usage: ctx <command> [args]
   save <context...>     replace the current thread context
   show                  print the current thread
   list [--all] [--titles] list threads newest first (--titles one per line)
-  inbox [--all]         list inbox items (--all includes done)
-  done <id>             mark an inbox item done by its id (such as n98)
-  review                print open inbox items
+  inbox [--thread] [--all]
+                        list inbox items, or with --thread the private notes
+                        of the current thread (--all includes done)
+  done <id>             mark a note done by its id (such as n98)
+  review                print open inbox items and private notes per thread
   status [--json]       print current status (elapsed / spent in JSON)
   stats [--days N] [--json] summarize event activity (default 7 days)
   digest [--day|--week] [--date YYYY-MM-DD] [--sessions <file>] [--write]
@@ -102,11 +121,18 @@ func parse(args []string) (command, error) {
 	case "help", "-h", "--help":
 		return cmdHelp{}, nil
 	case "note":
-		text, err := oneLine(args[1:])
+		note := cmdNote{}
+		words := args[1:]
+		if len(words) > 0 && words[0] == "--thread" {
+			note.scope = scopeThread
+			words = words[1:]
+		}
+		text, err := oneLine(words)
 		if err != nil {
 			return nil, fmt.Errorf("note: %w", err)
 		}
-		return cmdNote{text: text}, nil
+		note.text = text
+		return note, nil
 	case "finish":
 		title, err := oneLine(args[1:])
 		if err != nil {
@@ -146,13 +172,18 @@ func parse(args []string) (command, error) {
 		}
 		return list, nil
 	case "inbox":
-		if len(args) == 1 {
-			return cmdInbox{}, nil
+		var inbox cmdInbox
+		for _, arg := range args[1:] {
+			switch arg {
+			case "--all":
+				inbox.all = true
+			case "--thread":
+				inbox.scope = scopeThread
+			default:
+				return nil, fmt.Errorf("inbox: usage: ctx inbox [--thread] [--all]")
+			}
 		}
-		if len(args) == 2 && args[1] == "--all" {
-			return cmdInbox{all: true}, nil
-		}
-		return nil, fmt.Errorf("inbox: usage: ctx inbox [--all]")
+		return inbox, nil
 	case "done":
 		if len(args) != 2 {
 			return nil, fmt.Errorf("done: usage: ctx done <id>")
@@ -276,7 +307,7 @@ func execute(cmd command, opts Options) error {
 		_, err := io.WriteString(opts.Stdout, usage)
 		return err
 	case cmdNote:
-		return withLock(opts, func() error { return addNote(c.text, opts) })
+		return withLock(opts, func() error { return addNote(c, opts) })
 	case cmdFinish:
 		return withLock(opts, func() error { return runFinish(c.title, opts) })
 	case cmdPause:
@@ -290,7 +321,7 @@ func execute(cmd command, opts Options) error {
 	case cmdList:
 		return runList(c, opts)
 	case cmdInbox:
-		return runInbox(c.all, opts)
+		return runInbox(c, opts)
 	case cmdDone:
 		return withLock(opts, func() error { return runDone(c.noteID, opts) })
 	case cmdReview:
@@ -354,7 +385,10 @@ func noteLine(note state.Note) string {
 	return note.ID + " " + note.Created.Local().Format("2006-01-02 15:04") + " " + note.Text
 }
 
-func addNote(text string, opts Options) error {
+// errNoCurrentThread is returned by commands that act on the current thread.
+var errNoCurrentThread = errors.New("no current thread: run `ctx start <title>` first")
+
+func addNote(c cmdNote, opts Options) error {
 	cur, err := load(opts)
 	if err != nil {
 		return err
@@ -363,12 +397,18 @@ func addNote(text string, opts Options) error {
 		Time:   opts.Now,
 		Type:   state.EventNoteAdded,
 		NoteID: state.NextNoteID(cur.state),
-		Text:   text,
+		Text:   c.text,
+	}
+	if c.scope == scopeThread {
+		if cur.state.Current == "" {
+			return errNoCurrentThread
+		}
+		ev.Thread = cur.state.Current
 	}
 	if _, err := record(opts, ev); err != nil {
 		return err
 	}
-	_, err = fmt.Fprintf(opts.Stdout, "noted: %s %s\n", ev.NoteID, text)
+	_, err = fmt.Fprintf(opts.Stdout, "noted: %s %s\n", ev.NoteID, c.text)
 	return err
 }
 
@@ -395,7 +435,7 @@ func runSave(context string, opts Options) error {
 		return err
 	}
 	if cur.state.Current == "" {
-		return fmt.Errorf("no current thread: run `ctx start <title>` first")
+		return errNoCurrentThread
 	}
 	ev := state.Event{
 		Time:    opts.Now,
@@ -495,14 +535,20 @@ func runList(c cmdList, opts Options) error {
 	return nil
 }
 
-func runInbox(all bool, opts Options) error {
+func runInbox(c cmdInbox, opts Options) error {
 	cur, err := load(opts)
 	if err != nil {
 		return err
 	}
-	notes := state.OpenNotes(cur.state)
-	if all {
-		notes = cur.state.Notes
+	notes := state.PublicNotes(cur.state)
+	if c.scope == scopeThread {
+		if cur.state.Current == "" {
+			return errNoCurrentThread
+		}
+		notes = state.ThreadNotes(cur.state, cur.state.Current)
+	}
+	if !c.all {
+		notes = state.OpenNotes(notes)
 	}
 	if len(notes) == 0 {
 		_, err = fmt.Fprintln(opts.Stdout, "inbox is empty")
@@ -546,16 +592,32 @@ func runReview(opts Options) error {
 	if err != nil {
 		return err
 	}
-	notes := state.OpenNotes(cur.state)
-	if _, err := fmt.Fprintln(opts.Stdout, "== inbox =="); err != nil {
+	if err := printReviewSection(opts.Stdout, "inbox", state.OpenNotes(state.PublicNotes(cur.state))); err != nil {
+		return err
+	}
+	// Finished threads are included: their open notes show up nowhere else.
+	for _, summary := range state.AllSummaries(cur.state) {
+		notes := state.OpenNotes(state.ThreadNotes(cur.state, summary.Title))
+		if len(notes) == 0 {
+			continue
+		}
+		if err := printReviewSection(opts.Stdout, "thread: "+summary.Title, notes); err != nil {
+			return err
+		}
+	}
+	return nil
+}
+
+func printReviewSection(w io.Writer, heading string, notes []state.Note) error {
+	if _, err := fmt.Fprintf(w, "== %s ==\n", heading); err != nil {
 		return err
 	}
 	if len(notes) == 0 {
-		_, err = fmt.Fprintln(opts.Stdout, "(empty)")
+		_, err := fmt.Fprintln(w, "(empty)")
 		return err
 	}
 	for _, note := range notes {
-		if _, err := fmt.Fprintln(opts.Stdout, noteLine(note)); err != nil {
+		if _, err := fmt.Fprintln(w, noteLine(note)); err != nil {
 			return err
 		}
 	}

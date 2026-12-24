@@ -85,7 +85,7 @@ func TestBuildDailyReport(t *testing.T) {
 	for _, want := range []string{
 		"- switches: 2 (avg 2.0/day)",
 		"- threads: 2",
-		"- captures: 2 added, 1 done, 1 open at end",
+		"- captures: 2 added, 1 done, 1 inbox open at end",
 		"| B | 1 | 22h00m |",
 		"| A | 1 | 1h00m |",
 		"- 02:00 n1 keep me",

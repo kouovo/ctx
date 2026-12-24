@@ -50,7 +50,7 @@ func TestProjectReplaysEventLog(t *testing.T) {
 	if !s.Notes[0].DoneAt.Equal(t2) || s.Notes[0].Text != "first" {
 		t.Fatalf("first note = %+v", s.Notes[0])
 	}
-	open := OpenNotes(s)
+	open := OpenNotes(s.Notes)
 	if len(open) != 1 || open[0].ID != "n2" {
 		t.Fatalf("open notes = %+v", open)
 	}
@@ -395,7 +395,7 @@ func TestSnapshotCacheAndFallbacks(t *testing.T) {
 		t.Fatalf("AppendEvent: %v", err)
 	}
 	s, err = LoadState(dir)
-	if err != nil || len(OpenNotes(s)) != 0 || !s.Notes[0].Done {
+	if err != nil || len(OpenNotes(s.Notes)) != 0 || !s.Notes[0].Done {
 		t.Fatalf("tail replay: %+v err=%v", s, err)
 	}
 

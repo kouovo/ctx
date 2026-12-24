@@ -3,6 +3,7 @@ package cli
 import (
 	"bytes"
 	"encoding/json"
+	"errors"
 	"fmt"
 	"io"
 	"os"
@@ -650,6 +651,63 @@ func TestRunStats(t *testing.T) {
 	for _, want := range []string{"last 1 days", "context switches: 1", "top threads: auth (1)"} {
 		if !strings.Contains(out.String(), want) {
 			t.Fatalf("stats output missing %q: %q", want, out.String())
+		}
+	}
+}
+
+func TestThreadNotesStayInTheirThread(t *testing.T) {
+	opts, out, _ := testOptions(t.TempDir(), "")
+	run := func(args ...string) string {
+		t.Helper()
+		out.Reset()
+		mustRun(t, opts, args...)
+		return out.String()
+	}
+	run("note", "public one")
+	run("start", "A")
+	run("note", "--thread", "private a")
+	run("start", "B")
+	run("note", "--thread", "private b")
+
+	if got := run("inbox"); !strings.Contains(got, "public one") || strings.Contains(got, "private") {
+		t.Fatalf("inbox = %q", got)
+	}
+	if got := run("inbox", "--thread"); got != "n3 2026-12-19 14:32 private b\n" {
+		t.Fatalf("thread inbox = %q", got)
+	}
+
+	var status state.Status
+	if err := json.Unmarshal([]byte(run("status", "--json")), &status); err != nil {
+		t.Fatal(err)
+	}
+	if status.Inbox != 1 || status.ThreadNotes != 1 {
+		t.Fatalf("status = %+v", status)
+	}
+	if got := run("stats"); !strings.Contains(got, "captures: 3, open inbox: 1") {
+		t.Fatalf("stats = %q", got)
+	}
+	if got := run("digest"); !strings.Contains(got, "n2 (A) private a") || !strings.Contains(got, "1 inbox open at end") {
+		t.Fatalf("digest = %q", got)
+	}
+
+	run("done", "n3")
+	if got := run("inbox", "--thread", "--all"); !strings.HasPrefix(got, "[x] n3 ") {
+		t.Fatalf("thread inbox --all = %q", got)
+	}
+
+	// An open note of a finished thread must still surface in review.
+	run("finish", "A")
+	review := run("review")
+	if !strings.Contains(review, "== thread: A ==\nn2 ") || strings.Contains(review, "thread: B") {
+		t.Fatalf("review = %q", review)
+	}
+}
+
+func TestThreadNotesNeedCurrentThread(t *testing.T) {
+	opts, _, _ := testOptions(t.TempDir(), "")
+	for _, args := range [][]string{{"note", "--thread", "x"}, {"inbox", "--thread"}} {
+		if err := Run(args, opts); !errors.Is(err, errNoCurrentThread) {
+			t.Fatalf("Run(%v) = %v, want errNoCurrentThread", args, err)
 		}
 	}
 }

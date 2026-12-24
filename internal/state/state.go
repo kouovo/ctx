@@ -61,9 +61,12 @@ type Event struct {
 	Key     string       `json:"key,omitempty"`
 }
 
-// Note is one inbox item projected from the log.
+// Note is one captured line projected from the log. Thread is the title of the
+// thread that owns it; an empty Thread means a public note, shown in the inbox
+// whatever thread is current.
 type Note struct {
 	ID      string    `json:"id"`
+	Thread  string    `json:"thread,omitempty"`
 	Text    string    `json:"text"`
 	Created time.Time `json:"created"`
 	Done    bool      `json:"done,omitzero"`
@@ -119,15 +122,17 @@ type Stats struct {
 	OpenInbox      int           `json:"openInbox"`
 }
 
-// Status is the compact bar state encoded as JSON for eww.
+// Status is the compact bar state encoded as JSON for eww. Inbox counts open
+// public notes, ThreadNotes the open private notes of the current thread.
 type Status struct {
-	Text    string `json:"text"`
-	State   string `json:"state"`
-	Title   string `json:"title"`
-	Context string `json:"context"`
-	Inbox   int    `json:"inbox"`
-	Elapsed string `json:"elapsed,omitempty"`
-	Spent   string `json:"spent,omitempty"`
+	Text        string `json:"text"`
+	State       string `json:"state"`
+	Title       string `json:"title"`
+	Context     string `json:"context"`
+	Inbox       int    `json:"inbox"`
+	ThreadNotes int    `json:"threadNotes"`
+	Elapsed     string `json:"elapsed,omitempty"`
+	Spent       string `json:"spent,omitempty"`
 }
 
 func eventsPath(dir string) string   { return filepath.Join(dir, "events.jsonl") }
@@ -204,7 +209,10 @@ func Apply(s State, ev Event) (State, error) {
 		if slices.ContainsFunc(next.Notes, func(n Note) bool { return n.ID == ev.NoteID }) {
 			return s, fmt.Errorf("note %q already exists", ev.NoteID)
 		}
-		next.Notes = append(next.Notes, Note{ID: ev.NoteID, Text: ev.Text, Created: ev.Time})
+		if _, ok := next.Threads[ev.Thread]; ev.Thread != "" && !ok {
+			return s, fmt.Errorf("thread %q not found", ev.Thread)
+		}
+		next.Notes = append(next.Notes, Note{ID: ev.NoteID, Thread: ev.Thread, Text: ev.Text, Created: ev.Time})
 	case EventNoteDone:
 		idx := slices.IndexFunc(next.Notes, func(n Note) bool { return n.ID == ev.NoteID })
 		if idx < 0 {
@@ -326,7 +334,7 @@ func AppendEvent(dir string, ev Event) error {
 
 // snapshotVersion changes whenever the projection rules change; an older
 // snapshot is ignored and the log is replayed from the start.
-const snapshotVersion = 4
+const snapshotVersion = 5
 
 // Snapshot caches the projected state of the log prefix ending at Offset
 // bytes of events.jsonl. It is a derived cache: a missing, stale or corrupt
@@ -464,10 +472,33 @@ func readSnapshot(dir string) (Snapshot, bool) {
 	return snap, true
 }
 
-// OpenNotes returns the notes that are not done yet.
-func OpenNotes(s State) []Note {
-	open := make([]Note, 0, len(s.Notes))
+// PublicNotes returns the inbox: notes that belong to no thread, open or done.
+func PublicNotes(s State) []Note {
+	return notesOwnedBy(s, "")
+}
+
+// ThreadNotes returns the private notes of the thread title, open or done.
+func ThreadNotes(s State, title string) []Note {
+	if title == "" {
+		panic("ThreadNotes needs a thread title")
+	}
+	return notesOwnedBy(s, title)
+}
+
+func notesOwnedBy(s State, thread string) []Note {
+	var owned []Note
 	for _, note := range s.Notes {
+		if note.Thread == thread {
+			owned = append(owned, note)
+		}
+	}
+	return owned
+}
+
+// OpenNotes returns the notes that are not done yet.
+func OpenNotes(notes []Note) []Note {
+	open := make([]Note, 0, len(notes))
+	for _, note := range notes {
 		if !note.Done {
 			open = append(open, note)
 		}
@@ -606,7 +637,8 @@ const topThreadsLimit = 5
 // CollectStats summarizes event activity over the last days days. Switches
 // count thread_selected events that move from a non-empty thread to a
 // different one; re-selecting the current thread or starting from no thread
-// is not a switch. OpenInbox counts the notes left open after all events.
+// is not a switch. OpenInbox counts the public notes left open after all
+// events; Captures counts public and private notes.
 func CollectStats(events []Event, now time.Time, days int) Stats {
 	if days < 1 {
 		days = 1
@@ -622,7 +654,9 @@ func CollectStats(events []Event, now time.Time, days int) Stats {
 		inWindow := !ev.Time.Before(threshold)
 		switch ev.Type {
 		case EventNoteAdded:
-			openNotes[ev.NoteID] = true
+			if ev.Thread == "" {
+				openNotes[ev.NoteID] = true
+			}
 			if inWindow {
 				stats.Captures++
 			}
@@ -670,7 +704,7 @@ func CollectStats(events []Event, now time.Time, days int) Stats {
 // BuildStatus derives the compact eww bar status from the projected state.
 func BuildStatus(s State, now time.Time) Status {
 	title, thread, ok := CurrentThread(s)
-	open := len(OpenNotes(s))
+	open := len(OpenNotes(PublicNotes(s)))
 	st := Status{State: "off", Inbox: open}
 	text := "CTX --"
 	if ok {
@@ -682,6 +716,10 @@ func BuildStatus(s State, now time.Time) Status {
 		text = "CTX " + title
 		if thread.Context != "" {
 			text += " | " + thread.Context
+		}
+		st.ThreadNotes = len(OpenNotes(ThreadNotes(s, title)))
+		if st.ThreadNotes > 0 {
+			text += fmt.Sprintf(" | #%d", st.ThreadNotes)
 		}
 	}
 	if open > 0 {
