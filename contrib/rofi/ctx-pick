@@ -17,36 +17,48 @@ if ctx status --json 2>/dev/null | grep -q '"state":"active"'; then
 	fi
 fi
 
+create_label="-- create --"
+
+# The create row comes last and is "permanent": rofi keeps it visible whatever
+# is typed. NUL cannot live in a shell variable, so it is printed in place.
+print_rows() {
+	[ -z "$candidates" ] || printf '%s\n' "$candidates"
+	printf '%s\0permanent\037true\n' "$create_label"
+}
+
+create_index=0
+[ -z "$candidates" ] || create_index=$(printf '%s\n' "$candidates" | wc -l)
+
 # Output is "<row index>|<typed text>"; the index is -1 for custom input.
-# Shift+Return is kb-accept-alt by default, so it is unbound there first.
-result=$(printf '%s' "$candidates" | rofi -dmenu -no-fixed-num-lines -p 'ctx thread >' \
-	-mesg 'Return: switch  Shift+Return: create only  Alt+Return: finish' \
-	-format 'i|f' -kb-accept-alt '' \
-	-kb-custom-1 Alt+Return -kb-custom-2 Shift+Return)
+result=$(print_rows | rofi -dmenu -no-fixed-num-lines -p 'ctx thread >' \
+	-format 'i|f' -kb-custom-1 Alt+Return)
 status=$?
 case "$status" in
-0 | 10 | 11) ;;
+0 | 10) ;;
 1) exit 0 ;;
 *) exit "$status" ;;
 esac
 
 index=${result%%|*}
 typed=${result#*|}
-# Create always takes the typed text: the highlighted row is only a fuzzy match.
-if [ "$status" -eq 11 ] || [ "$index" -lt 0 ]; then
+if [ "$index" -eq "$create_index" ]; then
+	# Finishing the create row makes no sense, so Alt+Return is a no-op there.
+	[ "$status" -eq 0 ] || exit 0
+	action=create
+	title=$typed
+elif [ "$index" -lt 0 ]; then
+	action=start
 	title=$typed
 else
+	action=start
 	title=$(printf '%s\n' "$candidates" | sed -n "$((index + 1))p")
 fi
+[ "$status" -ne 10 ] || action=finish
 title=$(printf '%s' "$title" | tr -s '[:space:]' ' ' | sed 's/^ *//; s/ *$//')
 [ -n "$title" ] || exit 0
 
-if [ "$title" = "$pause_label" ]; then
+if [ "$action" != create ] && [ "$title" = "$pause_label" ]; then
 	exec ctx pause
 fi
 
-case "$status" in
-10) exec ctx finish "$title" ;;
-11) exec ctx create "$title" ;;
-*) exec ctx start "$title" ;;
-esac
+exec ctx "$action" "$title"

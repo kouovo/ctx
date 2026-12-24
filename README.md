@@ -133,11 +133,11 @@ single spaces.
   inbox.
 - `ctx-pick` lists active threads (`ctx list --titles`), plus a trailing
   `-- pause --` entry while a thread is current that runs `ctx pause` to clear
-  the selection. Selecting a thread switches to it; typing a new title selects
-  it, creating the thread when missing. `Alt+Return` (`rofi -kb-custom-1`, exit
+  the selection. Selecting a thread switches to it. The `-- create --` row stays
+  visible while you type; picking it creates a thread from the typed text and
+  stays on the current one. `Control+Return` (rofi's accept-custom key) creates
+  the typed thread and switches to it. `Alt+Return` (`rofi -kb-custom-1`, exit
   code 10) finishes the selected thread instead of switching to it.
-  `Shift+Return` creates a thread from the typed text and stays on the current
-  one; it ignores the highlighted row.
 - `ctx-notes` lists open notes as `<id> YYYY-MM-DD HH:MM text`. It opens on the
   private notes of the current thread, or on the inbox when no thread is
   current; `Tab` switches between the two and keeps the typed text. Picking a
